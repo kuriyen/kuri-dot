@@ -1,0 +1,764 @@
+//! The household: who lives in the home, who among them is under age and
+//! who is an owner, their devices, and the services each may use.
+//!
+//! It is kept as a numbered log of [`Change`]s. [`Household`] is the log
+//! folded up to some number: [`Household::apply`] checks one change against
+//! it and, only if the change is allowed, makes it. A refused change leaves
+//! the household as it was.
+//!
+//! Every rule a change is checked against is here, so the same household is
+//! the same whoever folds it:
+//! - A name once given to a person is never given again.
+//! - A person is a minor until said otherwise, and every change says it: a
+//!   person added names `minor` and `owner` both, with no default.
+//! - An owner is an adult.
+//! - Once the household has anyone, it has an owner: the first person added
+//!   is one, and the last owner can neither be removed nor stop being one.
+//!   Otherwise no one could reach setup again.
+//! - A device is paired from a ticket written here first, for one person and
+//!   one role, and the ticket pairs only that one device.
+//! - Removing a person takes their devices, their tickets and what they were
+//!   given with them; removing a service takes it from everyone.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::str::FromStr;
+
+use kuri_link::{PeerId, Person};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::fault::{Code, Fault};
+
+/// A person's name, or a service's: `1` to 64 bytes of `a-z`, `0-9` and
+/// `-`, as Kuri Link names a person.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Name(String);
+
+impl Name {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for Name {
+    type Err = Fault;
+
+    fn from_str(s: &str) -> Result<Name, Fault> {
+        Person::new(s)
+            .map(|p| Name(p.as_str().to_owned()))
+            .map_err(|_| {
+                Fault::new(
+                    Code::BadName,
+                    format!("{s:?} is not a name: 1 to 64 bytes of a-z, 0-9 and -"),
+                )
+            })
+    }
+}
+
+/// A paired device, by its key, in the form Kuri Link prints it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Device(String);
+
+impl Device {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<PeerId> for Device {
+    fn from(id: PeerId) -> Device {
+        Device(id.to_string())
+    }
+}
+
+impl FromStr for Device {
+    type Err = Fault;
+
+    /// Read as Kuri Link reads a key, and kept as it prints one, so one
+    /// device is never two entries.
+    fn from_str(s: &str) -> Result<Device, Fault> {
+        s.parse::<PeerId>()
+            .map(Device::from)
+            .map_err(|e| Fault::new(Code::BadName, format!("{s:?} is not a device's key: {e}")))
+    }
+}
+
+/// A pairing ticket, by the name the gateway gave it: `1` to 128 bytes of
+/// ASCII letters, digits, `-` and `_`. Never the ticket itself, which pairs
+/// a device and is not kept here.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TicketId(String);
+
+impl TicketId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for TicketId {
+    type Err = Fault;
+
+    fn from_str(s: &str) -> Result<TicketId, Fault> {
+        let fits = !s.is_empty()
+            && s.len() <= 128
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if fits {
+            Ok(TicketId(s.to_owned()))
+        } else {
+            Err(Fault::new(
+                Code::BadName,
+                format!("{s:?} is not a ticket's name: 1 to 128 bytes of A-Z, a-z, 0-9, - and _"),
+            ))
+        }
+    }
+}
+
+macro_rules! text_serde {
+    ($($t:ty),*) => {$(
+        impl fmt::Display for $t {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl Serialize for $t {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(&self.0)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $t {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let s = String::deserialize(d)?;
+                // The whole fault, code first, so a request that names a bad
+                // name is refused with `bad_name` (`service::decode`).
+                s.parse().map_err(|e: Fault| serde::de::Error::custom(e))
+            }
+        }
+    )*};
+}
+
+text_serde!(Name, Device, TicketId);
+
+/// What a device is paired as. It never changes: a device paired as one
+/// role is removed and another paired to use it as another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// The native app on a person's phone or computer.
+    App,
+    /// The setup page, for its person.
+    Setup,
+    /// The app's web page, for its person.
+    Page,
+    /// The preview page.
+    Preview,
+}
+
+/// One change to the household, as setup writes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "change", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Change {
+    /// A person is added. The first person added is an owner.
+    AddPerson {
+        person: Name,
+        minor: bool,
+        owner: bool,
+    },
+    /// A person is removed, with their devices, their tickets not yet used
+    /// and the services they were given. Their name stays used.
+    RemovePerson { person: Name },
+    /// A person is said to be under age, or not.
+    SetMinor { person: Name, minor: bool },
+    /// A person is made an owner, or stops being one.
+    SetOwner { person: Name, owner: bool },
+    /// The gateway issued a ticket that pairs one device for this person and
+    /// role, good until `expires` (Unix seconds). Whether it is redeemed in
+    /// time is the gateway's to judge; this records whose it is.
+    IssueTicket {
+        ticket: TicketId,
+        person: Name,
+        role: Role,
+        expires: u64,
+    },
+    /// A ticket not yet redeemed is withdrawn.
+    WithdrawTicket { ticket: TicketId },
+    /// A device redeemed a ticket: it is paired for the ticket's person and
+    /// role, and the ticket is used.
+    PairDevice { device: Device, ticket: TicketId },
+    /// A device is unpaired.
+    RemoveDevice { device: Device },
+    /// The home runs a service.
+    AddService { service: Name },
+    /// The home stops running a service; no one keeps it.
+    RemoveService { service: Name },
+    /// A person is given a service by name.
+    Grant { person: Name, service: Name },
+    /// A service given by name is taken back.
+    Revoke { person: Name, service: Name },
+}
+
+/// A person in the household.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    pub minor: bool,
+    pub owner: bool,
+    /// The services given to this person by name. An owner may use every
+    /// service the home runs; these are the ones they keep if they stop
+    /// being one.
+    pub services: BTreeSet<Name>,
+}
+
+/// A paired device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Paired {
+    pub person: Name,
+    pub role: Role,
+}
+
+/// A ticket issued and not yet redeemed or withdrawn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ticket {
+    pub person: Name,
+    pub role: Role,
+    pub expires: u64,
+}
+
+/// The household, as its log says up to some number.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Household {
+    pub persons: BTreeMap<Name, Member>,
+    /// Every name ever given to a person, the names of persons removed
+    /// included.
+    pub used: BTreeSet<Name>,
+    pub devices: BTreeMap<Device, Paired>,
+    pub tickets: BTreeMap<TicketId, Ticket>,
+    pub services: BTreeSet<Name>,
+}
+
+impl Household {
+    /// Makes `change` if the household allows it; otherwise says why not and
+    /// leaves the household as it was.
+    pub fn apply(&mut self, change: &Change) -> Result<(), Fault> {
+        match change {
+            Change::AddPerson {
+                person,
+                minor,
+                owner,
+            } => {
+                if self.used.contains(person) {
+                    return Err(Fault::new(
+                        Code::NameUsed,
+                        format!("{person} was given to someone already"),
+                    ));
+                }
+                if *minor && *owner {
+                    return Err(minor_owner(person));
+                }
+                if self.persons.is_empty() && !owner {
+                    return Err(Fault::new(
+                        Code::LastOwner,
+                        "the first person in the household is an owner",
+                    ));
+                }
+                self.used.insert(person.clone());
+                self.persons.insert(
+                    person.clone(),
+                    Member {
+                        minor: *minor,
+                        owner: *owner,
+                        services: BTreeSet::new(),
+                    },
+                );
+            }
+            Change::RemovePerson { person } => {
+                let member = self.person(person)?;
+                if member.owner {
+                    self.another_owner(person)?;
+                }
+                self.persons.remove(person);
+                self.devices.retain(|_, d| &d.person != person);
+                self.tickets.retain(|_, t| &t.person != person);
+            }
+            Change::SetMinor { person, minor } => {
+                let member = self.person(person)?;
+                if member.minor == *minor {
+                    return Err(no_change(
+                        person,
+                        if *minor { "a minor" } else { "an adult" },
+                    ));
+                }
+                if *minor && member.owner {
+                    return Err(minor_owner(person));
+                }
+                self.member(person).minor = *minor;
+            }
+            Change::SetOwner { person, owner } => {
+                let member = self.person(person)?;
+                if member.owner == *owner {
+                    return Err(no_change(
+                        person,
+                        if *owner { "an owner" } else { "not an owner" },
+                    ));
+                }
+                if *owner && member.minor {
+                    return Err(minor_owner(person));
+                }
+                if !owner {
+                    self.another_owner(person)?;
+                }
+                self.member(person).owner = *owner;
+            }
+            Change::IssueTicket {
+                ticket,
+                person,
+                role,
+                expires,
+            } => {
+                self.person(person)?;
+                if self.tickets.contains_key(ticket) {
+                    return Err(Fault::new(
+                        Code::Conflict,
+                        format!("ticket {ticket} is written already"),
+                    ));
+                }
+                self.tickets.insert(
+                    ticket.clone(),
+                    Ticket {
+                        person: person.clone(),
+                        role: *role,
+                        expires: *expires,
+                    },
+                );
+            }
+            Change::WithdrawTicket { ticket } => {
+                self.ticket(ticket)?;
+                self.tickets.remove(ticket);
+            }
+            Change::PairDevice { device, ticket } => {
+                self.ticket(ticket)?;
+                if self.devices.contains_key(device) {
+                    return Err(Fault::new(
+                        Code::Conflict,
+                        format!("device {device} is paired already"),
+                    ));
+                }
+                let Ticket { person, role, .. } = self.tickets.remove(ticket).expect("checked");
+                self.devices.insert(device.clone(), Paired { person, role });
+            }
+            Change::RemoveDevice { device } => {
+                if self.devices.remove(device).is_none() {
+                    return Err(Fault::new(
+                        Code::NotFound,
+                        format!("no device {device} is paired"),
+                    ));
+                }
+            }
+            Change::AddService { service } => {
+                if !self.services.insert(service.clone()) {
+                    return Err(Fault::new(
+                        Code::Conflict,
+                        format!("the home runs {service} already"),
+                    ));
+                }
+            }
+            Change::RemoveService { service } => {
+                self.service(service)?;
+                self.services.remove(service);
+                for member in self.persons.values_mut() {
+                    member.services.remove(service);
+                }
+            }
+            Change::Grant { person, service } => {
+                self.service(service)?;
+                if self.person(person)?.services.contains(service) {
+                    return Err(Fault::new(
+                        Code::Conflict,
+                        format!("{person} was given {service} already"),
+                    ));
+                }
+                self.member(person).services.insert(service.clone());
+            }
+            Change::Revoke { person, service } => {
+                if !self.person(person)?.services.contains(service) {
+                    return Err(Fault::new(
+                        Code::NotFound,
+                        format!("{person} was not given {service}"),
+                    ));
+                }
+                self.member(person).services.remove(service);
+            }
+        }
+        Ok(())
+    }
+
+    fn person(&self, person: &Name) -> Result<&Member, Fault> {
+        self.persons
+            .get(person)
+            .ok_or_else(|| Fault::new(Code::NotFound, format!("no {person} in the household")))
+    }
+
+    fn member(&mut self, person: &Name) -> &mut Member {
+        self.persons.get_mut(person).expect("checked")
+    }
+
+    fn ticket(&self, ticket: &TicketId) -> Result<&Ticket, Fault> {
+        self.tickets.get(ticket).ok_or_else(|| {
+            Fault::new(
+                Code::NotFound,
+                format!("no ticket {ticket} waits to be redeemed"),
+            )
+        })
+    }
+
+    fn service(&self, service: &Name) -> Result<(), Fault> {
+        if self.services.contains(service) {
+            Ok(())
+        } else {
+            Err(Fault::new(
+                Code::NotFound,
+                format!("the home runs no {service}"),
+            ))
+        }
+    }
+
+    /// Whether an owner other than `person` is left.
+    fn another_owner(&self, person: &Name) -> Result<(), Fault> {
+        if self.persons.iter().any(|(n, m)| m.owner && n != person) {
+            Ok(())
+        } else {
+            Err(Fault::new(
+                Code::LastOwner,
+                format!("{person} is the household's last owner"),
+            ))
+        }
+    }
+}
+
+fn minor_owner(person: &Name) -> Fault {
+    Fault::new(
+        Code::MinorOwner,
+        format!("{person} cannot be a minor and an owner: an owner is an adult"),
+    )
+}
+
+fn no_change(person: &Name, already: &str) -> Fault {
+    Fault::new(Code::NoChange, format!("{person} is {already} already"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn n(s: &str) -> Name {
+        s.parse().unwrap()
+    }
+
+    fn t(s: &str) -> TicketId {
+        s.parse().unwrap()
+    }
+
+    fn device(seed: u8) -> Device {
+        kuri_link::NodeKey::from_bytes(&[seed; 32]).public().into()
+    }
+
+    fn add(person: &str, minor: bool, owner: bool) -> Change {
+        Change::AddPerson {
+            person: n(person),
+            minor,
+            owner,
+        }
+    }
+
+    /// ana, an owner; bo, a minor.
+    fn home() -> Household {
+        let mut h = Household::default();
+        h.apply(&add("ana", false, true)).unwrap();
+        h.apply(&add("bo", true, false)).unwrap();
+        h
+    }
+
+    fn refused(h: &mut Household, change: Change) -> Code {
+        let before = h.clone();
+        let code = h.apply(&change).unwrap_err().code;
+        assert_eq!(*h, before, "a refused change changed the household");
+        code
+    }
+
+    #[test]
+    fn the_first_person_is_an_owner() {
+        let mut h = Household::default();
+        assert_eq!(refused(&mut h, add("bo", false, false)), Code::LastOwner);
+        h.apply(&add("ana", false, true)).unwrap();
+    }
+
+    #[test]
+    fn a_name_is_never_given_twice() {
+        let mut h = home();
+        assert_eq!(refused(&mut h, add("bo", false, false)), Code::NameUsed);
+        h.apply(&Change::RemovePerson { person: n("bo") }).unwrap();
+        assert_eq!(refused(&mut h, add("bo", false, false)), Code::NameUsed);
+        assert!(h.used.contains(&n("bo")));
+    }
+
+    #[test]
+    fn an_owner_is_an_adult() {
+        let mut h = home();
+        assert_eq!(refused(&mut h, add("cy", true, true)), Code::MinorOwner);
+        let make_owner = Change::SetOwner {
+            person: n("bo"),
+            owner: true,
+        };
+        assert_eq!(refused(&mut h, make_owner), Code::MinorOwner);
+        let make_minor = Change::SetMinor {
+            person: n("ana"),
+            minor: true,
+        };
+        assert_eq!(refused(&mut h, make_minor), Code::MinorOwner);
+    }
+
+    #[test]
+    fn the_last_owner_stays() {
+        let mut h = home();
+        let remove = Change::RemovePerson { person: n("ana") };
+        let stop = Change::SetOwner {
+            person: n("ana"),
+            owner: false,
+        };
+        assert_eq!(refused(&mut h, remove.clone()), Code::LastOwner);
+        assert_eq!(refused(&mut h, stop.clone()), Code::LastOwner);
+        h.apply(&add("cy", false, true)).unwrap();
+        h.apply(&stop).unwrap();
+        h.apply(&remove).unwrap();
+        assert_eq!(
+            refused(&mut h, Change::RemovePerson { person: n("cy") }),
+            Code::LastOwner
+        );
+    }
+
+    #[test]
+    fn a_change_to_what_is_already_so_is_refused() {
+        let mut h = home();
+        let minor = Change::SetMinor {
+            person: n("bo"),
+            minor: true,
+        };
+        assert_eq!(refused(&mut h, minor), Code::NoChange);
+        let owner = Change::SetOwner {
+            person: n("ana"),
+            owner: true,
+        };
+        assert_eq!(refused(&mut h, owner), Code::NoChange);
+    }
+
+    #[test]
+    fn a_device_is_paired_from_its_ticket_once() {
+        let mut h = home();
+        let pair = |d: u8| Change::PairDevice {
+            device: device(d),
+            ticket: t("T1"),
+        };
+        assert_eq!(refused(&mut h, pair(1)), Code::NotFound);
+        h.apply(&Change::IssueTicket {
+            ticket: t("T1"),
+            person: n("bo"),
+            role: Role::App,
+            expires: 600,
+        })
+        .unwrap();
+        h.apply(&pair(1)).unwrap();
+        assert_eq!(
+            h.devices[&device(1)],
+            Paired {
+                person: n("bo"),
+                role: Role::App
+            }
+        );
+        assert!(h.tickets.is_empty());
+        assert_eq!(refused(&mut h, pair(2)), Code::NotFound);
+    }
+
+    #[test]
+    fn removing_a_person_takes_their_devices_and_tickets() {
+        let mut h = home();
+        for (ticket, person) in [("T1", "bo"), ("T2", "bo"), ("T3", "ana")] {
+            h.apply(&Change::IssueTicket {
+                ticket: t(ticket),
+                person: n(person),
+                role: Role::App,
+                expires: 600,
+            })
+            .unwrap();
+        }
+        h.apply(&Change::PairDevice {
+            device: device(1),
+            ticket: t("T1"),
+        })
+        .unwrap();
+        h.apply(&Change::RemovePerson { person: n("bo") }).unwrap();
+        assert!(h.devices.is_empty());
+        assert_eq!(h.tickets.keys().collect::<Vec<_>>(), [&t("T3")]);
+        let ticket_for_bo = Change::IssueTicket {
+            ticket: t("T4"),
+            person: n("bo"),
+            role: Role::App,
+            expires: 600,
+        };
+        assert_eq!(refused(&mut h, ticket_for_bo), Code::NotFound);
+    }
+
+    #[test]
+    fn removing_a_service_takes_it_from_everyone() {
+        let mut h = home();
+        let library = || n("pub-library");
+        let grant = || Change::Grant {
+            person: n("bo"),
+            service: library(),
+        };
+        assert_eq!(refused(&mut h, grant()), Code::NotFound);
+        h.apply(&Change::AddService { service: library() }).unwrap();
+        h.apply(&grant()).unwrap();
+        assert_eq!(refused(&mut h, grant()), Code::Conflict);
+        h.apply(&Change::RemoveService { service: library() })
+            .unwrap();
+        assert!(h.persons[&n("bo")].services.is_empty());
+        let revoke = Change::Revoke {
+            person: n("bo"),
+            service: library(),
+        };
+        assert_eq!(refused(&mut h, revoke), Code::NotFound);
+    }
+
+    fn ticket(h: &mut Household, id: &str, person: &str, role: Role) {
+        h.apply(&Change::IssueTicket {
+            ticket: t(id),
+            person: n(person),
+            role,
+            expires: 600,
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_ticket_is_withdrawn_once() {
+        let mut h = home();
+        ticket(&mut h, "T1", "bo", Role::Page);
+        assert_eq!(
+            refused(
+                &mut h,
+                Change::IssueTicket {
+                    ticket: t("T1"),
+                    person: n("ana"),
+                    role: Role::App,
+                    expires: 600
+                }
+            ),
+            Code::Conflict
+        );
+        let withdraw = Change::WithdrawTicket { ticket: t("T1") };
+        h.apply(&withdraw).unwrap();
+        assert!(h.tickets.is_empty());
+        assert_eq!(refused(&mut h, withdraw), Code::NotFound);
+    }
+
+    #[test]
+    fn a_device_paired_already_keeps_the_ticket_unused() {
+        let mut h = home();
+        ticket(&mut h, "T1", "bo", Role::App);
+        ticket(&mut h, "T2", "ana", Role::Setup);
+        h.apply(&Change::PairDevice {
+            device: device(1),
+            ticket: t("T1"),
+        })
+        .unwrap();
+        let again = Change::PairDevice {
+            device: device(1),
+            ticket: t("T2"),
+        };
+        assert_eq!(refused(&mut h, again), Code::Conflict);
+        assert!(h.tickets.contains_key(&t("T2")));
+        h.apply(&Change::PairDevice {
+            device: device(2),
+            ticket: t("T2"),
+        })
+        .unwrap();
+        assert_eq!(h.devices[&device(2)].role, Role::Setup);
+    }
+
+    #[test]
+    fn a_device_is_removed_once() {
+        let mut h = home();
+        ticket(&mut h, "T1", "bo", Role::App);
+        h.apply(&Change::PairDevice {
+            device: device(1),
+            ticket: t("T1"),
+        })
+        .unwrap();
+        let remove = Change::RemoveDevice { device: device(1) };
+        h.apply(&remove).unwrap();
+        assert!(h.devices.is_empty());
+        assert!(h.persons.contains_key(&n("bo")));
+        assert_eq!(refused(&mut h, remove), Code::NotFound);
+    }
+
+    #[test]
+    fn a_minor_grows_up_and_may_then_be_an_owner() {
+        let mut h = home();
+        h.apply(&Change::SetMinor {
+            person: n("bo"),
+            minor: false,
+        })
+        .unwrap();
+        assert!(!h.persons[&n("bo")].minor);
+        h.apply(&Change::SetOwner {
+            person: n("bo"),
+            owner: true,
+        })
+        .unwrap();
+        assert!(h.persons[&n("bo")].owner);
+    }
+
+    #[test]
+    fn a_service_given_is_taken_back() {
+        let mut h = home();
+        let drive = || n("pub-drive");
+        h.apply(&Change::AddService { service: drive() }).unwrap();
+        assert_eq!(
+            refused(&mut h, Change::AddService { service: drive() }),
+            Code::Conflict
+        );
+        h.apply(&Change::Grant {
+            person: n("bo"),
+            service: drive(),
+        })
+        .unwrap();
+        let revoke = Change::Revoke {
+            person: n("bo"),
+            service: drive(),
+        };
+        h.apply(&revoke).unwrap();
+        assert!(h.persons[&n("bo")].services.is_empty());
+        assert!(h.services.contains(&drive()));
+        assert_eq!(refused(&mut h, revoke), Code::NotFound);
+    }
+
+    #[test]
+    fn a_change_says_every_claim_and_nothing_else() {
+        let read = |json: &str| serde_json::from_str::<Change>(json);
+        assert_eq!(
+            read(r#"{"change":"add_person","person":"bo","minor":true,"owner":false}"#).unwrap(),
+            add("bo", true, false)
+        );
+        // No default for minor: a person added in a hurry is not an adult.
+        assert!(read(r#"{"change":"add_person","person":"bo","owner":false}"#).is_err());
+        assert!(
+            read(r#"{"change":"add_person","person":"bo","minor":true,"owner":false,"x":1}"#)
+                .is_err()
+        );
+        assert!(
+            read(r#"{"change":"add_person","person":"Bo","minor":true,"owner":false}"#).is_err()
+        );
+        assert!(read(r#"{"change":"pair_device","device":"nope","ticket":"T1"}"#).is_err());
+    }
+}

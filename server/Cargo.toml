@@ -1,0 +1,22 @@
+[package]
+name = "kuri-dot"
+version = "0.0.0"
+description = "kuri-dot's service: a home's accounts, starting with its household, served as the Kuri Link app `dot`."
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+ciborium = "0.2.2"
+kuri-link = { git = "https://github.com/kuriyen/kuri-link", tag = "v0.6.0" }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "signal", "sync"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time"] }
