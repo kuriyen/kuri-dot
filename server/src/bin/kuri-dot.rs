@@ -30,7 +30,7 @@ async fn run() -> Result<(), String> {
         return Err("usage: kuri-dot STATE".into());
     };
     let state = PathBuf::from(state);
-    std::fs::create_dir_all(&state).map_err(|e| format!("{}: {e}", state.display()))?;
+    private_dir(&state).map_err(|e| format!("{}: {e}", state.display()))?;
     let log = Sqlite::open(&state.join("household.sqlite")).map_err(|f| f.to_string())?;
     let dot = Dot::new(Box::new(log)).map_err(|f| f.to_string())?;
 
@@ -151,14 +151,38 @@ fn find(file: &Path, ticket: &Path) -> Result<Found, String> {
         .map_err(|e| format!("{}: {e}", file.display()))
 }
 
-/// Keeps `addr` in `file`, whole or not at all.
+/// Makes STATE, or keeps it, readable by kuri-dot's user alone: the log
+/// says who in the home is under age, and the key is kuri-dot's own.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Keeps `addr` in `file`, whole or not at all, and on disk before the
+/// ticket it came from is removed: after a power cut, an empty `gateway`
+/// with the ticket gone could only be mended by pairing again.
 fn keep(file: &Path, addr: &PeerAddr) -> Result<(), String> {
     let mut next = file.as_os_str().to_owned();
     next.push(".next");
     let next = PathBuf::from(next);
-    std::fs::write(&next, format!("{addr}\n"))
-        .and_then(|()| std::fs::rename(&next, file))
-        .map_err(|e| format!("{}: {e}", file.display()))
+    let written = (|| {
+        let mut f = std::fs::File::create(&next)?;
+        std::io::Write::write_all(&mut f, format!("{addr}\n").as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&next, file)?;
+        // The rename itself is on disk once the folder is.
+        #[cfg(unix)]
+        if let Some(dir) = file.parent() {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Ok::<_, std::io::Error>(())
+    })();
+    written.map_err(|e| format!("{}: {e}", file.display()))
 }
 
 fn registered(registration: &Registration) -> String {

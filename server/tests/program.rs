@@ -121,6 +121,12 @@ async fn it_pairs_once_and_gives_no_device_the_household() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(state.join("household.sqlite").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&state).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "STATE is kuri-dot's alone");
+        }
         drop(dot);
         dot = start(&state);
         let refused = refusal(&ana, &at, &mut dot).await;
