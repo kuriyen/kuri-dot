@@ -55,7 +55,10 @@ async fn run() -> Result<(), String> {
                 .await
                 .map_err(|e| format!("pairing with the gateway: {e}"))?;
             keep(&gateway_file, &addr)?;
-            std::fs::remove_file(&path).map_err(|e| {
+            // The removal is on disk once the folder is: else a power cut
+            // could bring the used ticket back, and every start would try it.
+            let removed = std::fs::remove_file(&path).and_then(|()| sync_dir(&path));
+            removed.map_err(|e| {
                 format!(
                     "paired, but removing the used ticket {} failed: {e}; \
                      remove it, or the next start tries it again",
@@ -153,12 +156,29 @@ fn find(file: &Path, ticket: &Path) -> Result<Found, String> {
 
 /// Makes STATE, or keeps it, readable by kuri-dot's user alone: the log
 /// says who in the home is under age, and the key is kuri-dot's own.
+/// One made here is made so, never open for a moment first; one already
+/// there is tightened.
 fn private_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)?;
+    Ok(())
+}
+
+/// Syncs the folder `path` is in, so that a rename or a removal in it is
+/// on disk.
+fn sync_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
     }
     Ok(())
 }
@@ -176,10 +196,7 @@ fn keep(file: &Path, addr: &PeerAddr) -> Result<(), String> {
         f.sync_all()?;
         std::fs::rename(&next, file)?;
         // The rename itself is on disk once the folder is.
-        #[cfg(unix)]
-        if let Some(dir) = file.parent() {
-            std::fs::File::open(dir)?.sync_all()?;
-        }
+        sync_dir(file)?;
         Ok::<_, std::io::Error>(())
     })();
     written.map_err(|e| format!("{}: {e}", file.display()))
@@ -207,4 +224,45 @@ async fn stopped() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{keep, private_dir};
+    use kuri_link::{NodeKey, PeerAddr};
+
+    #[test]
+    fn the_gateways_address_replaces_the_old_one_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gateway");
+        let first = PeerAddr::new(NodeKey::generate().public());
+        let second = PeerAddr::new(NodeKey::generate().public());
+        keep(&file, &first).unwrap();
+        // A longer leftover from a write cut short is replaced, not kept.
+        std::fs::write(dir.path().join("gateway.next"), "x".repeat(4096)).unwrap();
+        keep(&file, &second).unwrap();
+        let kept: PeerAddr = std::fs::read_to_string(&file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(kept, second);
+        assert!(!dir.path().join("gateway.next").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_is_made_private_and_kept_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let made = dir.path().join("a").join("state");
+        private_dir(&made).unwrap();
+        assert_eq!(mode(&made), 0o700, "made private");
+        let open = dir.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        private_dir(&open).unwrap();
+        assert_eq!(mode(&open), 0o700, "tightened");
+    }
 }

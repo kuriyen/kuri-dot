@@ -86,6 +86,13 @@ async fn it_pairs_once_and_gives_no_device_the_household() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         std::fs::create_dir_all(&state).unwrap();
+        // Open to others, whatever the umask, so that the test sees
+        // kuri-dot tighten it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         std::fs::write(
             state.join("gateway.ticket"),
             format!("{}\n", gateway.pairing().issue(at.clone(), MINUTE)),
