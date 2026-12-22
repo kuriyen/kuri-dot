@@ -216,10 +216,11 @@ impl Directory for Home {
         household(&self.0, move |h| apart(h, &there, &new))
     }
 
-    fn gone<'a>(&'a self, dots: &'a [Dot]) -> Answer<'a, bool> {
-        let dots = dots.to_vec();
+    fn gone<'a>(&'a self, dots: &'a [Dot]) -> Answer<'a, Vec<Dot>> {
+        let mut dots = dots.to_vec();
         household(&self.0, move |h| {
-            dots.iter().all(|dot| kind(h, dot).is_none())
+            dots.retain(|dot| kind(h, dot).is_none());
+            dots
         })
     }
 }

@@ -2,8 +2,11 @@
 //! [`kuri_dot_chat::Store`].
 //!
 //! Not the household's file: the two are written at different paces and by
-//! different rules, and either can be put back from a copy without the
-//! other. A backup takes both.
+//! different rules. A backup takes both, and chat's can be put back from a
+//! copy without the household's. The household is not to be put back to a
+//! time before chat's: it would no longer know every name it has given, and
+//! whoever was given one again would be in the conversations of the person
+//! who had it first.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -23,14 +26,30 @@ pub struct Logs {
 }
 
 /// The layout this version writes, kept in SQLite's `user_version`.
+///
+/// It covers what an entry may say as well as the tables: a kuri-dot that
+/// does not know a kind of entry cannot read a conversation past it.
 const LAYOUT: i64 = 1;
+
+fn layout(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row("PRAGMA user_version", [], |r| r.get(0))
+}
 
 impl Logs {
     /// The logs at `path`, made if there are none.
     pub fn open(path: &Path) -> Result<Logs, StoreError> {
-        Connection::open(path)
-            .and_then(Logs::start)
-            .map_err(|e| StoreError(format!("{}: {e}", path.display())))
+        let failed = |e: rusqlite::Error| StoreError(format!("{}: {e}", path.display()));
+        let db = Connection::open(path).map_err(failed)?;
+        // Read before anything is written, so a file this version does not
+        // know is left exactly as it was.
+        let layout = layout(&db).map_err(failed)?;
+        if layout > LAYOUT {
+            return Err(StoreError(format!(
+                "{}: the logs' layout is {layout}, newer than this kuri-dot's {LAYOUT}",
+                path.display()
+            )));
+        }
+        Logs::start(db).map_err(failed)
     }
 
     /// Logs kept only in memory, for tests.
@@ -41,14 +60,7 @@ impl Logs {
     }
 
     fn start(db: Connection) -> rusqlite::Result<Logs> {
-        // The layout is read before anything is written, so a file this
-        // version does not know is left exactly as it was.
-        let layout: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if layout > LAYOUT {
-            return Err(rusqlite::Error::InvalidParameterName(format!(
-                "the logs' layout is {layout}, newer than this kuri-dot's {LAYOUT}"
-            )));
-        }
+        let layout = layout(&db)?;
         // FULL: a commit is on disk, not only in the write-ahead log's
         // buffers, before append returns.
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
@@ -272,6 +284,7 @@ mod tests {
             .execute_batch("PRAGMA user_version = 2;")
             .unwrap();
         let refused = Logs::open(&path).unwrap_err();
-        assert!(refused.0.contains("newer"), "{refused}");
+        let says = ": the logs' layout is 2, newer than this kuri-dot's 1";
+        assert!(refused.0.ends_with(says), "{refused}");
     }
 }

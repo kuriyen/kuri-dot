@@ -84,7 +84,7 @@ pub struct List {
 #[serde(deny_unknown_fields)]
 pub struct Messages {
     pub conversation: ConversationId,
-    /// The message at the thread's root.
+    /// A message in the thread, as [`MessageView::thread`] names it.
     #[serde(default)]
     pub thread: Option<MessageId>,
     #[serde(default)]
@@ -206,9 +206,10 @@ pub struct MessageView {
     /// Empty once it is recalled.
     pub blocks: Vec<Block>,
     pub mentions: Mentions,
+    /// None also if the asker joined after what it answers was said.
     pub reply_to: Option<MessageId>,
-    /// The thread it is in, by the message at its root; none for a message
-    /// that answers nothing.
+    /// The thread it is in, by the first message of it that the asker sees;
+    /// none for that one, and for a message that answers nothing.
     pub thread: Option<MessageId>,
     pub edits: u32,
     pub edited_at: Option<u64>,

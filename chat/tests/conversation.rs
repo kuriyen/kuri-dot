@@ -122,7 +122,7 @@ fn added(members: &[&str]) -> Fact {
 fn removed(members: &[&str]) -> Fact {
     Fact::Removed {
         members: members.iter().map(|m| dot(m)).collect(),
-        gone: false,
+        gone: vec![],
     }
 }
 
@@ -252,8 +252,14 @@ fn anyone_takes_out_those_who_are_gone() {
     let mut log = Log::group("ana", &["bo", "cy"]);
     let gone = Fact::Removed {
         members: vec![dot("ana")],
-        gone: true,
+        gone: vec![dot("ana")],
     };
+    // bo was added by someone else in between: nobody said that they are.
+    let both = Fact::Removed {
+        members: vec![dot("ana"), dot("bo")],
+        gone: vec![dot("ana")],
+    };
+    assert_eq!(log.refused("r0", "cy", both), Code::NotKeeper);
     assert_eq!(log.refused("r", "di", gone.clone()), Code::NotFound);
     log.append("r1", "cy", gone).unwrap();
     assert_eq!(log.folded.keeper(), Some(&dot("bo")));
@@ -289,6 +295,36 @@ fn a_tree_of_replies_is_one_thread() {
         log.reply("r4", "bo", "nothing").unwrap_err().code,
         Code::NotFound
     );
+}
+
+#[test]
+fn who_joined_later_is_not_told_of_what_was_before() {
+    let mut log = Log::group("ana", &["bo"]);
+    log.say("root", "ana");
+    log.append("a", "ana", added(&["cy"])).unwrap();
+    log.reply("r1", "bo", "root").unwrap();
+    log.reply("r2", "ana", "r1").unwrap();
+    log.reply("r3", "bo", "root").unwrap();
+    let seen = |reader: &str, message: &str| {
+        let (reader, conversation) = (dot(reader), &log.folded);
+        let message = conversation.message(&reader, &id(message)).unwrap();
+        let answers = conversation.answers(&reader, message);
+        let thread = conversation.thread(&reader, message);
+        (answers.map(|m| m.as_str()), thread.map(|m| m.as_str()))
+    };
+    assert_eq!(seen("bo", "root"), (None, None));
+    assert_eq!(seen("bo", "r1"), (Some("root"), Some("root")));
+    assert_eq!(seen("bo", "r3"), (Some("root"), Some("root")));
+    assert_eq!(seen("cy", "r1"), (None, None));
+    assert_eq!(seen("cy", "r2"), (Some("r1"), Some("r1")));
+    assert_eq!(seen("cy", "r3"), (None, Some("r1")));
+    let thread = |reader, of| log.list(reader, Some(of), Page::Newest, 9);
+    assert_eq!(thread("cy", "r1"), ["r1", "r2", "r3"]);
+    assert_eq!(thread("bo", "root"), ["root", "r1", "r2", "r3"]);
+    let hidden = log
+        .folded
+        .list(&dot("cy"), Some(&id("root")), Page::Newest, 9);
+    assert_eq!(hidden.unwrap_err().code, Code::NotFound);
 }
 
 #[test]

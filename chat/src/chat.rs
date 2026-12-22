@@ -52,9 +52,9 @@ pub trait Directory: Send + Sync {
     /// No dot is in both lists, nor twice in one; `new` may be empty.
     fn apart<'a>(&'a self, there: &'a [Dot], new: &'a [Dot]) -> Apart<'a>;
 
-    /// Whether every one of `dots` is no more: not kept from anyone, but not
-    /// the host's any longer. Whoever is left in a group may take them out.
-    fn gone<'a>(&'a self, dots: &'a [Dot]) -> Answer<'a, bool>;
+    /// Those of `dots` that are no more: not kept from anyone, but not the
+    /// host's any longer. Whoever is left in a group may take them out.
+    fn gone<'a>(&'a self, dots: &'a [Dot]) -> Answer<'a, Vec<Dot>>;
 }
 
 /// What a [`Directory`] answers with.
@@ -83,6 +83,10 @@ struct Folded {
     /// The store's newest change folded.
     change: u64,
     conversations: HashMap<ConversationId, Conversation>,
+    /// Those whose log holds something that does not read, and why. They are
+    /// set aside as far as they were folded: what comes after cannot be
+    /// known, and nobody else's conversation is held up by it.
+    broken: HashMap<ConversationId, Fault>,
     /// Each conversation's latest change.
     changed: HashMap<ConversationId, u64>,
     /// Which conversations a dot is in.
@@ -156,7 +160,7 @@ impl Chat {
         let id = ConversationId::direct(me, &ask.with);
         let mut folded = self.folded.lock().await;
         self.follow(&mut folded).await?;
-        if !folded.conversations.contains_key(&id) {
+        if !folded.begun(&id)? {
             self.together(me, [&ask.with]).await?;
             let entry = self.entry(BEGIN.parse()?, me, Fact::Direct { with: ask.with });
             Conversation::begin(1, &entry)?;
@@ -176,7 +180,7 @@ impl Chat {
         let entry = self.entry(ask.id, me, fact);
         let mut folded = self.folded.lock().await;
         self.follow(&mut folded).await?;
-        if !folded.conversations.contains_key(&id) {
+        if !folded.begun(&id)? {
             Conversation::begin(1, &entry)?;
             let Fact::Group { members, .. } = &entry.fact else {
                 unreachable!("made above")
@@ -208,7 +212,7 @@ impl Chat {
         let id = &ask.conversation;
         let mut folded = self.folded.lock().await;
         self.follow(&mut folded).await?;
-        let conversation = folded.conversation(id)?;
+        let conversation = folded.conversation(me, id)?;
         // Sent again, perhaps by one who left by it and sees nothing here
         // any more. What the host said of the others then is not compared:
         // it may say something else by now.
@@ -235,16 +239,18 @@ impl Chat {
             // Those not in it are out of it already: nothing to write.
             if !out.is_empty() {
                 let others: Vec<Dot> = out.into_iter().filter(|dot| dot != me).collect();
-                let gone = !others.is_empty()
-                    && conversation.keeper() != Some(me)
-                    && self.directory.gone(&others).await.map_err(storage)?;
+                let gone = if others.is_empty() || conversation.keeper() == Some(me) {
+                    Vec::new()
+                } else {
+                    self.directory.gone(&others).await.map_err(storage)?
+                };
                 let entry = self.entry(ask.id, me, Fact::Removed { members, gone });
                 conversation.check(&entry)?;
                 self.append(&mut folded, id, &entry).await?;
                 self.settled(&folded, id, &entry).await?;
             }
         }
-        let conversation = folded.conversation(id)?;
+        let conversation = folded.conversation(me, id)?;
         let conversation = if conversation.sees(me, conversation.newest()) {
             Some(self.view(&folded, me, id).await?)
         } else {
@@ -314,7 +320,7 @@ impl Chat {
         let mut folded = self.folded.lock().await;
         self.follow(&mut folded).await?;
         let number = folded
-            .conversation(&ask.conversation)?
+            .conversation(me, &ask.conversation)?
             .message(me, &ask.message)?
             .number;
         if number > folded.read(me, &ask.conversation) {
@@ -347,8 +353,8 @@ impl Chat {
         let mut folded = self.folded.lock().await;
         self.follow(&mut folded).await?;
         let mut active: Vec<Active> = Vec::new();
-        for id in folded.of.get(me).into_iter().flatten() {
-            let conversation = folded.conversation(id)?;
+        for id in folded.of(me) {
+            let conversation = folded.conversation(me, id)?;
             let at = match conversation.last(me)? {
                 Some(message) => message.at,
                 None => conversation.made_at(),
@@ -389,7 +395,7 @@ impl Chat {
         };
         let mut folded = self.folded.lock().await;
         self.follow(&mut folded).await?;
-        let conversation = folded.conversation(&ask.conversation)?;
+        let conversation = folded.conversation(me, &ask.conversation)?;
         let found = conversation.list(me, ask.thread.as_ref(), page, limit(ask.limit))?;
         // Filled from the end the asker is at, so that what is left out for
         // its size is what the next page begins with.
@@ -402,7 +408,9 @@ impl Chat {
         let mut messages = Vec::with_capacity(nearest.len());
         let mut room = MAX_ANSWER;
         for message in &nearest {
-            let view = self.message(me, &ask.conversation, message).await?;
+            let view = self
+                .message(me, conversation, &ask.conversation, message)
+                .await?;
             if !fits(&mut room, &view, messages.is_empty()) {
                 break;
             }
@@ -429,7 +437,7 @@ impl Chat {
         let limit = limit(ask.limit);
         let mut folded = self.folded.lock().await;
         self.follow(&mut folded).await?;
-        let conversation = folded.conversation(&ask.conversation)?;
+        let conversation = folded.conversation(me, &ask.conversation)?;
         let newest = conversation.newest();
         if !conversation.sees(me, newest) {
             return Err(unknown());
@@ -470,7 +478,9 @@ impl Chat {
                     .filter(|id| counted && !told.contains(id))
                     .and_then(|id| conversation.message(me, &id).ok());
                 if let Some(message) = message {
-                    let view = self.message(me, &ask.conversation, message).await?;
+                    let view = self
+                        .message(me, conversation, &ask.conversation, message)
+                        .await?;
                     if messages.len() == limit || !fits(&mut room, &view, messages.is_empty()) {
                         break 'full;
                     }
@@ -505,7 +515,7 @@ impl Chat {
         if after.0 > folded.change {
             return Err(expired());
         }
-        let of = folded.of.get(me).into_iter().flatten();
+        let of = folded.of(me);
         let left = folded.left.get(me).into_iter().flatten();
         let mut changed: Vec<(u64, &ConversationId, bool)> = of
             .map(|id| (folded.changed(me, id), id, true))
@@ -563,8 +573,9 @@ impl Chat {
     ) -> Result<MessageView, Fault> {
         let mut folded = self.folded.lock().await;
         self.write(&mut folded, id, entry).await?;
-        let message = folded.conversation(id)?.message(me, message)?;
-        self.message(me, id, message).await
+        let conversation = folded.conversation(me, id)?;
+        let message = conversation.message(me, message)?;
+        self.message(me, conversation, id, message).await
     }
 
     /// Writes `entry` into a conversation there is, once however often it is
@@ -576,7 +587,7 @@ impl Chat {
         entry: &Entry,
     ) -> Result<(), Fault> {
         self.follow(folded).await?;
-        let conversation = folded.conversation(id)?;
+        let conversation = folded.conversation(&entry.by, id)?;
         // Someone outside learns nothing, not even that an id is taken.
         if !conversation.sees(&entry.by, conversation.newest()) {
             return Err(unknown());
@@ -645,7 +656,9 @@ impl Chat {
         id: &ConversationId,
         entry: &Entry,
     ) -> Result<(), Fault> {
-        let Some(Written { number, refused }) = folded.conversation(id)?.written(&entry.id) else {
+        let Some(Written { number, refused }) =
+            folded.conversation(&entry.by, id)?.written(&entry.id)
+        else {
             return Err(Fault::new(
                 Code::Storage,
                 format!("{} was written and is not in the log", entry.id),
@@ -676,11 +689,16 @@ impl Chat {
             }
             for change in changes {
                 if let Some(id) = change.log.strip_prefix(TALK) {
-                    let id: ConversationId = id.parse().map_err(|f| broken(&change.log, 0, f))?;
-                    folded.changed.insert(id.clone(), change.change);
-                    self.follow_talk(folded, &change, id).await?;
-                } else if let Some(dot) = change.log.strip_prefix(DOT) {
-                    let dot = dot.parse().map_err(|f| broken(&change.log, 0, f))?;
+                    // Another name is no conversation's: not chat's log.
+                    if let Ok(id) = id.parse::<ConversationId>()
+                        && !folded.broken.contains_key(&id)
+                    {
+                        folded.changed.insert(id.clone(), change.change);
+                        self.follow_talk(folded, &change, id).await?;
+                    }
+                } else if let Some(dot) = change.log.strip_prefix(DOT)
+                    && let Ok(dot) = dot.parse()
+                {
                     self.follow_marks(folded, &change, dot).await?;
                 }
                 folded.change = change.change;
@@ -704,11 +722,23 @@ impl Chat {
                 return Ok(());
             }
             for row in rows {
-                let entry = entry_of(log, &row)?;
+                let entry = match entry_of(log, &row) {
+                    Ok(entry) => entry,
+                    Err(fault) => {
+                        folded.broken.insert(id, fault);
+                        return Ok(());
+                    }
+                };
                 let (joined, left) = match folded.conversations.get_mut(&id) {
                     None => {
-                        let begun = Conversation::begin(row.number, &entry)
-                            .map_err(|f| broken(log, row.number, f))?;
+                        let begun = match Conversation::begin(row.number, &entry) {
+                            Ok(begun) => begun,
+                            Err(fault) => {
+                                let fault = broken(log, row.number, fault);
+                                folded.broken.insert(id, fault);
+                                return Ok(());
+                            }
+                        };
                         let members = begun.members().cloned().collect();
                         folded.conversations.insert(id.clone(), begun);
                         (members, Vec::new())
@@ -756,8 +786,12 @@ impl Chat {
                 return Ok(());
             }
             for row in rows {
-                let mark: Mark =
-                    serde_json::from_str(&row.body).map_err(|e| broken(log, row.number, e))?;
+                marks.newest = row.number;
+                // One that does not read is passed over: each says how far
+                // for itself, and the next one makes up for it.
+                let Ok(mark) = serde_json::from_str::<Mark>(&row.body) else {
+                    continue;
+                };
                 let read = marks.read.entry(mark.conversation).or_default();
                 // Two devices may write out of order: the furthest counts.
                 if mark.number > read.number {
@@ -766,7 +800,6 @@ impl Chat {
                         change: *change,
                     };
                 }
-                marks.newest = row.number;
             }
         }
     }
@@ -822,9 +855,9 @@ impl Chat {
         me: &Dot,
         id: &ConversationId,
     ) -> Result<ConversationView, Fault> {
-        let conversation = folded.conversation(id)?;
+        let conversation = folded.conversation(me, id)?;
         let last = match conversation.last(me)? {
-            Some(message) => Some(self.message(me, id, message).await?),
+            Some(message) => Some(self.message(me, conversation, id, message).await?),
             None => None,
         };
         let (kind, name, description) = match conversation.group() {
@@ -849,6 +882,7 @@ impl Chat {
     async fn message(
         &self,
         me: &Dot,
+        conversation: &Conversation,
         id: &ConversationId,
         message: &Message,
     ) -> Result<MessageView, Fault> {
@@ -866,8 +900,8 @@ impl Chat {
             at: message.at,
             blocks,
             mentions: message.mentions.clone(),
-            reply_to: message.reply_to.clone(),
-            thread: message.thread.clone(),
+            reply_to: conversation.answers(me, message).cloned(),
+            thread: conversation.thread(me, message).cloned(),
             edits: message.edits,
             edited_at: message.edited_at,
             recalled: message.recalled(),
@@ -886,8 +920,30 @@ impl Chat {
 }
 
 impl Folded {
-    fn conversation(&self, id: &ConversationId) -> Result<&Conversation, Fault> {
-        self.conversations.get(id).ok_or_else(unknown)
+    /// The conversation, whether or not `me` is in it: the caller asks. Of
+    /// one that is set aside only those in it are told.
+    fn conversation(&self, me: &Dot, id: &ConversationId) -> Result<&Conversation, Fault> {
+        let conversation = self.conversations.get(id).ok_or_else(unknown)?;
+        match self.broken.get(id) {
+            None => Ok(conversation),
+            Some(fault) if conversation.sees(me, conversation.newest()) => Err(fault.clone()),
+            Some(_) => Err(unknown()),
+        }
+    }
+
+    /// Those `me` is in, but for the ones set aside.
+    fn of(&self, me: &Dot) -> impl Iterator<Item = &ConversationId> {
+        let of = self.of.get(me).into_iter().flatten();
+        of.filter(|id| !self.broken.contains_key(id))
+    }
+
+    /// Whether the conversation has begun. One whose first entry does not
+    /// read has, and nobody can be told more of it.
+    fn begun(&self, id: &ConversationId) -> Result<bool, Fault> {
+        match (self.conversations.contains_key(id), self.broken.get(id)) {
+            (false, Some(fault)) => Err(fault.clone()),
+            (begun, _) => Ok(begun),
+        }
     }
 
     /// The number up to which `dot` has read the conversation.

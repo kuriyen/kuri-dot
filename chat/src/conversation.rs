@@ -227,10 +227,10 @@ impl Conversation {
                         "a direct conversation is between its two; neither leaves it",
                     ));
                 }
-                let others = members
-                    .iter()
-                    .any(|dot| *dot != entry.by && self.members.contains_key(dot));
-                if others && !gone && self.keeper() != Some(&entry.by) {
+                let others = members.iter().any(|dot| {
+                    *dot != entry.by && !gone.contains(dot) && self.members.contains_key(dot)
+                });
+                if others && self.keeper() != Some(&entry.by) {
                     return Err(Fault::new(
                         Code::NotKeeper,
                         "only the group's keeper takes others out of it",
@@ -416,7 +416,7 @@ impl Conversation {
     }
 
     /// Up to `limit` of the messages `reader` sees, oldest first: of the
-    /// whole conversation, or of the `thread` named by its root.
+    /// whole conversation, or of the thread that the message `thread` is in.
     pub fn list(
         &self,
         reader: &Dot,
@@ -436,11 +436,13 @@ impl Conversation {
         };
         let numbers: Box<dyn DoubleEndedIterator<Item = u64>> = match thread {
             None => Box::new(self.order.range((from, to)).map(|(&number, _)| number)),
-            Some(root) => match self.threads.get(root) {
-                Some(numbers) => Box::new(numbers.range((from, to)).copied()),
-                // Not answered yet, or no message's id at all.
-                None => return self.seen(since, root).map(|_| Vec::new()),
-            },
+            Some(id) => {
+                let message = self.seen(since, id)?;
+                match self.threads.get(message.thread.as_ref().unwrap_or(id)) {
+                    Some(numbers) => Box::new(numbers.range((from, to)).copied()),
+                    None => return Ok(Vec::new()),
+                }
+            }
         };
         let mut numbers: Vec<u64> = match page {
             Page::After(_) => numbers.take(limit).collect(),
@@ -451,6 +453,22 @@ impl Conversation {
             .into_iter()
             .map(|number| &self.messages[&self.order[&number]])
             .collect())
+    }
+
+    /// What `message` answers, if `reader` sees that.
+    pub fn answers<'a>(&self, reader: &Dot, message: &'a Message) -> Option<&'a MessageId> {
+        let to = message.reply_to.as_ref()?;
+        self.message(reader, to).is_ok().then_some(to)
+    }
+
+    /// The thread `message` is in, as `reader` sees it: named by its first
+    /// message, or for someone who joined later by the first they see, which
+    /// to them answers nothing. They are not told that there was another.
+    pub fn thread(&self, reader: &Dot, message: &Message) -> Option<&MessageId> {
+        let since = self.members.get(reader)?;
+        let numbers = &self.threads[message.thread.as_ref()?];
+        let first = numbers.range(since..).next()?;
+        (*first != message.number).then(|| &self.order[first])
     }
 
     /// How many messages after `read` `reader` has yet to see: others', and

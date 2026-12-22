@@ -51,10 +51,10 @@ impl Directory for Apartness {
         })
     }
 
-    fn gone<'a>(&'a self, dots: &'a [Dot]) -> Answer<'a, bool> {
+    fn gone<'a>(&'a self, dots: &'a [Dot]) -> Answer<'a, Vec<Dot>> {
         Box::pin(async move {
             let gone = self.1.lock().unwrap();
-            Ok(dots.iter().all(|dot| gone.contains(dot)))
+            Ok(dots.iter().filter(|d| gone.contains(d)).cloned().collect())
         })
     }
 }
@@ -1073,4 +1073,52 @@ async fn those_kept_apart_no_longer_react_and_may_take_back() {
     assert_eq!(code(more), Code::Unreachable);
     let back = home.chat.react(&ana, react("r3", "👍", false)).await;
     assert_eq!(back.unwrap().reactions, []);
+}
+
+/// As a file that was damaged, or that a newer program wrote to.
+#[tokio::test]
+async fn an_entry_that_does_not_read_stops_its_conversation_alone() {
+    let home = Home::new();
+    let (ana, bo) = (dot("ana"), dot("bo"));
+    let g = home.group("ana", &["bo"]).await;
+    home.say(&g, "ana", "m").await;
+    let start = now(&home.chat, "bo").await;
+    let odd = r#"{"id":"o","by":"ana","at":9,"fact":{"fact":"sang","song":"la"}}"#;
+    for (log, name) in [
+        (format!("talk/{g}"), "o"),
+        ("talk/not a conversation".into(), "o"),
+        ("dot/bo".into(), "o"),
+        (
+            format!("talk/{}", ConversationId::direct(&ana, &dot("cy"))),
+            "begin",
+        ),
+    ] {
+        home.store.append(&log, name, odd).await.unwrap();
+    }
+    for chat in [&home.chat, &home.another()] {
+        let conversation = g.clone();
+        let get = chat.get(&bo, Get { conversation }).await;
+        assert_eq!(code(get), Code::Storage);
+        let say = chat.say(&ana, say(&g, "m2", "hi")).await;
+        assert_eq!(code(say), Code::Storage);
+        let conversation = g.clone();
+        let outside = chat.get(&dot("cy"), Get { conversation }).await;
+        assert_eq!(code(outside), Code::NotFound);
+        let begun = chat.direct(&ana, Direct { with: dot("cy") }).await;
+        assert_eq!(code(begun), Code::Storage);
+
+        // Everything else goes on, the mark after the odd one included.
+        let direct = chat.direct(&ana, Direct { with: bo.clone() }).await;
+        let direct = direct.unwrap().id;
+        chat.say(&ana, self::say(&direct, "d", "hi")).await.unwrap();
+        let read = Read {
+            conversation: direct.clone(),
+            message: id("d"),
+        };
+        assert_eq!(chat.read(&bo, read).await.unwrap().unread, 0);
+        let listed = chat.list(&bo, List::default()).await.unwrap();
+        assert_eq!(listed.conversations.len(), 1);
+        let (told, _) = updates(chat, "bo", &start).await;
+        assert_eq!((told.len(), &told[0].id), (1, &direct));
+    }
 }

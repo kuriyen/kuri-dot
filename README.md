@@ -10,8 +10,9 @@ over [Kuri Link](https://github.com/kuriyen/kuri-link).
 > **Status:** the household is here, in `server/`: kept in an embedded
 > SQLite file behind an interface of its own, and served as the Kuri Link
 > app `dot`. Chat between the home's people is here too, served as the app
-> `chat`; agents, what happens as it happens, files and reactions are not
-> yet, nor is the Flutter package with its pages in `app/`.
+> `chat`. An agent can be in the household and in a conversation, and cannot
+> speak there yet. Files are not here yet, nor is the Flutter package with
+> its pages in `app/`.
 
 ## The household
 

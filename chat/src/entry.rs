@@ -30,6 +30,10 @@ impl Entry {
 }
 
 /// What an entry says.
+///
+/// A program that does not know a fact, or a block in one, cannot read the
+/// conversation it is in from there on, and sets it aside. So once there are
+/// logs, a new one is a new layout for whoever keeps them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "fact", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Fact {
@@ -49,10 +53,10 @@ pub enum Fact {
     /// leaves, or others.
     Removed {
         members: Vec<Dot>,
-        /// Whether the host said, as it was written, that none of them is
-        /// there any more. Then anyone in the group may take them out.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        gone: bool,
+        /// Those of them the host said are no more, as this was written.
+        /// Anyone in the group may take them out.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gone: Vec<Dot>,
     },
     /// A message, in answer to `reply_to` if that is given.
     Said {
