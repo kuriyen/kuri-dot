@@ -7,18 +7,19 @@ mod common;
 use std::time::Duration;
 
 use common::{MINUTE, Running, loopback, start};
-use kuri_dot::chat::{APP, DIRECT, FOLLOW, MESSAGES, SAY};
+use kuri_dot::chat::{APP, DIRECT, DOWNLOAD, FOLLOW, MESSAGES, SAY, UPLOAD};
 use kuri_dot::household::Change;
 use kuri_dot::service::{self, WriteArgs};
 use kuri_dot_chat::api::{
-    ConversationView, Cursor, Direct, Event, Follow, MessagePage, MessageView, Messages, Say,
+    ConversationView, Cursor, Direct, Download, Event, Follow, MessagePage, MessageView, Messages,
+    Say, Upload, Uploaded,
 };
 use kuri_dot_chat::{Block, Code, Fault};
 use kuri_link::{
     CallError, Duplex, Gateway, Given, Household, Node, PairedAs, Pairing, PeerAddr, PeerSet,
     Person, Relays, Role, Scope, from_value, to_value,
 };
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn node() -> Node {
     Node::builder()
@@ -59,17 +60,28 @@ async fn ask<A: serde::Serialize, T: serde::de::DeserializeOwned>(
     }
 }
 
-/// `asker` follows from `after`, asked again until kuri-dot is there.
+/// `asker` follows from `after`.
 async fn follow(
     asker: &Node,
     at: &PeerAddr,
     after: Option<Cursor>,
     program: &mut Running,
 ) -> Result<Duplex, Fault> {
-    let args = to_value(&Follow { after }).unwrap();
+    open(asker, at, FOLLOW, &Follow { after }, program).await
+}
+
+/// A stream `asker` opens, asked again until kuri-dot is there.
+async fn open(
+    asker: &Node,
+    at: &PeerAddr,
+    method: &str,
+    args: &impl serde::Serialize,
+    program: &mut Running,
+) -> Result<Duplex, Fault> {
+    let args = to_value(args).unwrap();
     loop {
         if let Ok(conn) = asker.connect(at.clone(), APP).await {
-            match conn.open(FOLLOW, args.clone()).await {
+            match conn.open(method, args.clone()).await {
                 Ok(stream) => return Ok(stream),
                 Err(CallError::Fault(fault)) => {
                     if let Some(fault) = Fault::parse(&fault.message) {
@@ -283,6 +295,51 @@ async fn two_people_talk_and_it_is_kept() {
             .await
             .unwrap();
         assert_eq!(read.messages, [question, answer]);
+
+        // She sends it a file, larger than one frame may be, and it reads it.
+        let bytes: Vec<u8> = (0..3_000_000_u32).map(|n| (n / 9) as u8).collect();
+        let upload = Upload {
+            conversation: asked.id.clone(),
+            size: bytes.len() as u64,
+        };
+        let mut sending = open(&ana, &at, UPLOAD, &upload, &mut program)
+            .await
+            .unwrap();
+        sending.send.write_all(&bytes).await.unwrap();
+        sending.send.shutdown().await.unwrap();
+        let mut kept = Vec::new();
+        sending.recv.read_to_end(&mut kept).await.unwrap();
+        let Uploaded::Kept { file, size } = ciborium::from_reader(&kept[..]).unwrap() else {
+            panic!("the file is not kept")
+        };
+        let photo = Say {
+            blocks: vec![Block::File {
+                file: file.clone(),
+                size,
+                name: "雲.jpg".into(),
+                media: "image/jpeg".into(),
+                picture: None,
+            }],
+            ..say("f", "", None)
+        };
+        let _: MessageView = ask(&ana, &at, APP, SAY, &photo, &mut program)
+            .await
+            .unwrap();
+        let download = Download {
+            conversation: asked.id.clone(),
+            message: photo.id,
+            file,
+            offset: 0,
+        };
+        let mut fetching = open(&helper, &at, DOWNLOAD, &download, &mut program)
+            .await
+            .unwrap();
+        let mut fetched = Vec::new();
+        fetching.recv.read_to_end(&mut fetched).await.unwrap();
+        assert!(fetched == bytes, "{} bytes came", fetched.len());
+        let refused = open(&bo, &at, DOWNLOAD, &download, &mut program).await;
+        assert_eq!(refused.unwrap_err().code, Code::NotFound);
+
         let refused: Result<ConversationView, Fault> =
             ask(&bo, &at, APP, DIRECT, &with, &mut program).await;
         assert_eq!(refused.unwrap_err().code, Code::Unreachable);

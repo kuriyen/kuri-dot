@@ -31,6 +31,12 @@ pub struct MessageId(String);
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConversationId(String);
 
+/// A file: the SHA-256 of its bytes, in hex. What it names never changes, so
+/// whoever has the bytes can tell that they are all of them and the right
+/// ones, and the same bytes sent twice are one file.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileId(String);
+
 const DIRECT: &str = "direct_";
 const GROUP: &str = "group_";
 
@@ -66,10 +72,16 @@ fn digest(parts: [&str; 2]) -> String {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part);
     }
-    hash.finalize()[..16]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex(&hash.finalize()[..16])
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn is_hex(s: &str, length: usize) -> bool {
+    let digit = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    s.len() == length && s.bytes().all(digit)
 }
 
 impl Dot {
@@ -79,6 +91,17 @@ impl Dot {
 }
 
 impl MessageId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FileId {
+    /// The file whose bytes went through `hash`, all of them.
+    pub fn of(hash: Sha256) -> FileId {
+        FileId(hex(&hash.finalize()))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -120,19 +143,27 @@ impl FromStr for ConversationId {
 
     fn from_str(s: &str) -> Result<ConversationId, Fault> {
         let hex = s.strip_prefix(DIRECT).or_else(|| s.strip_prefix(GROUP));
-        let fits = hex.is_some_and(|hex| {
-            hex.len() == 32
-                && hex
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        });
-        if !fits {
+        if !hex.is_some_and(|hex| is_hex(hex, 32)) {
             return Err(Fault::new(
                 Code::BadId,
                 format!("{s:?} is not a conversation's id"),
             ));
         }
         Ok(ConversationId(s.to_owned()))
+    }
+}
+
+impl FromStr for FileId {
+    type Err = Fault;
+
+    fn from_str(s: &str) -> Result<FileId, Fault> {
+        if !is_hex(s, 64) {
+            return Err(Fault::new(
+                Code::BadId,
+                format!("{s:?} is not a file's id: a SHA-256, 64 of 0-9 and a-f"),
+            ));
+        }
+        Ok(FileId(s.to_owned()))
     }
 }
 
@@ -162,7 +193,7 @@ macro_rules! text {
     )*};
 }
 
-text!(Dot, MessageId, ConversationId);
+text!(Dot, MessageId, ConversationId, FileId);
 
 #[cfg(test)]
 mod tests {

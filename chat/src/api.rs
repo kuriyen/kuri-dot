@@ -7,7 +7,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::blocks::{Block, Mentions};
-use crate::id::{ConversationId, Dot, MessageId};
+use crate::fault::Fault;
+use crate::id::{ConversationId, Dot, FileId, MessageId};
 
 /// A place in a list, given back as it came. What it says is chat's own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +126,65 @@ pub struct Say {
     pub blocks: Vec<Block>,
     #[serde(default)]
     pub reply_to: Option<MessageId>,
+}
+
+/// Sends a file of `size` bytes to a conversation, for a message to have
+/// once it is there. The asker sends the bytes and ends their side, and is
+/// answered with one [`Uploaded`].
+///
+/// Sent again, it is the same file. One that no message has a day later is
+/// removed, and so is one whose message was recalled, or edited to be
+/// without it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Upload {
+    pub conversation: ConversationId,
+    pub size: u64,
+}
+
+/// What became of an [`Upload`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Uploaded {
+    /// It is there, as a message names it.
+    Kept { file: FileId, size: u64 },
+    /// It is not.
+    Refused { error: Refusal },
+}
+
+/// A fault, where it is not what a call failed with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refusal {
+    /// One of [`Code`](crate::fault::Code)'s names, or one from later.
+    pub code: String,
+    /// For people.
+    pub detail: String,
+}
+
+impl From<Fault> for Uploaded {
+    fn from(Fault { code, detail }: Fault) -> Uploaded {
+        Uploaded::Refused {
+            error: Refusal {
+                code: code.to_string(),
+                detail,
+            },
+        }
+    }
+}
+
+/// Fetches a file `message` has, a preview too, from the byte `offset` on.
+/// The answer is the bytes and the end.
+///
+/// A stream that was cut off may end as if it were whole: whoever fetches
+/// counts the bytes, and asks again from where they are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Download {
+    pub conversation: ConversationId,
+    pub message: MessageId,
+    pub file: FileId,
+    #[serde(default)]
+    pub offset: u64,
 }
 
 /// Puts `blocks` in place of what `message` says. `id` names this edit.

@@ -3,8 +3,8 @@
 //! This crate is chat's contract ([`api`]), its rules ([`conversation`]) and
 //! the two put together over a log ([`Chat`]). It does not know what a
 //! household or an organisation is, how a request arrives or where a log is
-//! kept: its host says who is asking, whom they may reach ([`Directory`])
-//! and keeps the logs ([`Store`]).
+//! kept: its host says who is asking, whom they may reach ([`Directory`]),
+//! and keeps the logs ([`Store`]) and the files ([`Files`]).
 //!
 //! **The log is the truth.** A conversation is a numbered log of [`Entry`]s,
 //! only ever appended to; an edit, a recall and a new member are later
@@ -24,6 +24,7 @@ pub mod chat;
 pub mod conversation;
 pub mod entry;
 pub mod fault;
+pub mod files;
 pub mod id;
 pub mod store;
 
@@ -32,5 +33,6 @@ pub use chat::{Chat, Directory};
 pub use conversation::{Conversation, Message, Page};
 pub use entry::{Entry, Fact};
 pub use fault::{Code, Fault};
-pub use id::{ConversationId, Dot, MessageId};
+pub use files::Files;
+pub use id::{ConversationId, Dot, FileId, MessageId};
 pub use store::{Store, StoreError};

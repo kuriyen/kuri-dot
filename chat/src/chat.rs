@@ -10,14 +10,16 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::api::{
-    Add, Changed, Changes, ConversationView, Conversations, Cursor, Direct, Edit, Event, Get,
-    Group, Kind, List, MessagePage, MessageView, Messages, React, ReactionView, Read, Recall,
-    Remove, Removed, Say,
+    Add, Changed, Changes, ConversationView, Conversations, Cursor, Direct, Download, Edit, Event,
+    Get, Group, Kind, List, MessagePage, MessageView, Messages, React, ReactionView, Read, Recall,
+    Remove, Removed, Say, Upload,
 };
+use crate::blocks::{self, Block, Bytes, MAX_FILE};
 use crate::conversation::{Conversation, Message, Page, Written};
 use crate::entry::{Entry, Fact};
 use crate::fault::{Code, Fault};
-use crate::id::{ConversationId, Dot, MessageId};
+use crate::files::Files;
+use crate::id::{ConversationId, Dot, FileId, MessageId};
 use crate::store::{Answer, Change, Row, Store, StoreError};
 
 /// The most messages, or conversations, in one answer, and how many if the
@@ -65,6 +67,7 @@ pub type Apart<'a> =
 /// is never something a request says of itself.
 pub struct Chat {
     store: Arc<dyn Store>,
+    files: Arc<dyn Files>,
     directory: Arc<dyn Directory>,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
     /// Every log folded, brought up to the store's newest change at each
@@ -141,14 +144,17 @@ fn talk(id: &ConversationId) -> String {
 }
 
 impl Chat {
-    /// Chat over `store`, with `clock` for the time in Unix milliseconds.
+    /// Chat over `store` and `files`, with `clock` for the time in Unix
+    /// milliseconds.
     pub fn new(
         store: Arc<dyn Store>,
+        files: Arc<dyn Files>,
         directory: Arc<dyn Directory>,
         clock: impl Fn() -> u64 + Send + Sync + 'static,
     ) -> Chat {
         Chat {
             store,
+            files,
             directory,
             clock: Box::new(clock),
             folded: Mutex::default(),
@@ -313,6 +319,71 @@ impl Chat {
             },
         );
         self.tell(me, &ask.conversation, &message, &entry).await
+    }
+
+    /// Whether `me` may send a file to a conversation. Asked before the
+    /// first byte, and answered as saying something there would be.
+    pub async fn may_upload(&self, me: &Dot, ask: &Upload) -> Result<(), Fault> {
+        if ask.size > MAX_FILE {
+            return Err(Fault::new(
+                Code::TooLarge,
+                format!("{} bytes, over {MAX_FILE}", ask.size),
+            ));
+        }
+        let mut folded = self.folded.lock().await;
+        self.follow(&mut folded).await?;
+        let conversation = folded.conversation(me, &ask.conversation)?;
+        if !conversation.sees(me, conversation.newest()) {
+            return Err(unknown());
+        }
+        if conversation.group().is_none() {
+            let there: Vec<Dot> = conversation.members().cloned().collect();
+            self.together(me, &there).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether `me` may fetch a file: they see the message, and it has the
+    /// file now.
+    pub async fn may_download(&self, me: &Dot, ask: &Download) -> Result<(), Fault> {
+        let mut folded = self.folded.lock().await;
+        self.follow(&mut folded).await?;
+        let message = folded
+            .conversation(me, &ask.conversation)?
+            .message(me, &ask.message)?;
+        if message.files.iter().any(|one| one.file == ask.file) {
+            return Ok(());
+        }
+        Err(Fault::new(
+            Code::NotFound,
+            format!("{} has no such file", ask.message),
+        ))
+    }
+
+    /// Removes the files no message has: one that was sent for a message
+    /// that never came, or whose message was recalled or edited to be
+    /// without it. Of a conversation that does not read, or that the logs do
+    /// not have, nothing is known and nothing removed.
+    pub async fn sweep(&self) -> Result<(), Fault> {
+        let mut old: BTreeMap<ConversationId, Vec<FileId>> = BTreeMap::new();
+        for (id, file) in self.files.old().await.map_err(storage)? {
+            old.entry(id).or_default().push(file);
+        }
+        for (id, files) in old {
+            // Held while they go, so that nothing is said with one of them
+            // in between; and let go after each conversation.
+            let mut folded = self.folded.lock().await;
+            self.follow(&mut folded).await?;
+            let known = folded.conversations.get(&id);
+            let Some(conversation) = known.filter(|_| !folded.broken.contains_key(&id)) else {
+                continue;
+            };
+            let wanted: BTreeSet<&FileId> = conversation.files().map(|one| &one.file).collect();
+            for file in files.iter().filter(|file| !wanted.contains(file)) {
+                self.files.remove(&id, file).await.map_err(storage)?;
+            }
+        }
+        Ok(())
     }
 
     /// Notes how far `me` has read, for all their devices.
@@ -627,9 +698,35 @@ impl Chat {
                 }
                 _ => {}
             }
+            if let Fact::Said { blocks, .. } | Fact::Edited { blocks, .. } = &entry.fact {
+                self.have(id, blocks).await?;
+            }
             self.append(folded, id, entry).await?;
         }
         self.settled(folded, id, entry).await
+    }
+
+    /// Refuses blocks with a file whose bytes are not here, or are not as
+    /// many as they say.
+    async fn have(&self, id: &ConversationId, blocks: &[Block]) -> Result<(), Fault> {
+        for Bytes { file, size } in blocks::files(blocks) {
+            match self.files.size(id, &file).await.map_err(storage)? {
+                Some(there) if there == size => {}
+                Some(there) => {
+                    return Err(Fault::new(
+                        Code::BadContent,
+                        format!("{file} has {there} bytes, not {size}"),
+                    ));
+                }
+                None => {
+                    return Err(Fault::new(
+                        Code::NoFile,
+                        format!("{file} is not here; send it first"),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Appends `entry` and folds what is in the log then.

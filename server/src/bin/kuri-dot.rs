@@ -6,6 +6,7 @@
 //! names nothing else, no host included:
 //! - `household.sqlite`, the household's log;
 //! - `chat.sqlite`, chat's logs;
+//! - `files`, a folder of the files in chat;
 //! - `backend.key`, kuri-dot's own key, made at the first start;
 //! - `gateway.ticket`, a back-end ticket from the gateway, left there once
 //!   by whoever installs kuri-dot. kuri-dot pairs with it and removes it;
@@ -16,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kuri_dot::chat::{self, ChatService};
+use kuri_dot::files::{Folder, sync_dir};
 use kuri_dot::logs::Logs;
 use kuri_dot::service::{APP, Dot};
 use kuri_dot::store::Sqlite;
@@ -39,7 +41,9 @@ async fn run() -> Result<(), String> {
     let log = Sqlite::open(&state.join("household.sqlite")).map_err(|f| f.to_string())?;
     let dot = Dot::new(Box::new(log)).map_err(|f| f.to_string())?;
     let logs = Logs::open(&state.join("chat.sqlite")).map_err(|e| e.to_string())?;
-    let chats = ChatService::new(Arc::new(logs), dot.residents());
+    let files = Folder::open(&state.join("files")).map_err(|e| e.to_string())?;
+    let chats = ChatService::new(Arc::new(logs), files, dot.residents());
+    tokio::spawn(chats.sweeping());
 
     let key_path = state.join("backend.key");
     let gateway_file = state.join("gateway");
@@ -179,16 +183,6 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
     }
     #[cfg(not(unix))]
     std::fs::create_dir_all(dir)?;
-    Ok(())
-}
-
-/// Syncs the folder `path` is in, so that a rename or a removal in it is
-/// on disk.
-fn sync_dir(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    if let Some(dir) = path.parent() {
-        std::fs::File::open(dir)?.sync_all()?;
-    }
     Ok(())
 }
 

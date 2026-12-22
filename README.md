@@ -64,7 +64,8 @@ refused change takes no number. A fault's message is `<code>: <detail>`;
 `chat/` is chat itself, a crate that knows neither the household nor Kuri
 Link: its contract (`chat/src/api.rs`), its rules
 (`chat/src/conversation.rs`), and what it asks of whoever serves it, which
-is to say who is asking, whom they may reach, and to keep the logs.
+is to say who is asking, whom they may reach, and to keep the logs and the
+files.
 `server/` serves it to a home.
 
 A conversation is a numbered log, only ever appended to. An edit, a recall
@@ -85,7 +86,7 @@ the log.
   log keeps what it said before; no answer shows it.
 - Anyone in a conversation reacts to its messages, with up to 20 different
   emoji to one message.
-- A message is a list of blocks: text, code, a mention, a link.
+- A message is a list of blocks: text, code, a mention, a link, a file.
 - Whoever writes picks the id of what they write, at random. Sent again
   under the same id, it is written once.
 
@@ -112,6 +113,30 @@ and none of its person's.
 | `chat.read` | notes how far the asker has read |
 | `chat.changes` | the messages said, edited, recalled or reacted to in a conversation since a place in it |
 | `chat.follow` | opened, not called: tells which conversations change, as they do |
+| `chat.upload`, `chat.download` | opened, not called: sends a file to a conversation; fetches one a message has |
+
+### Files
+
+A file goes to its conversation first and into a message second:
+1. Open `chat.upload` with the conversation and the file's size, at most
+   1 GiB. Send the bytes and end your side. The answer is one CBOR value:
+   the file's id, which is the SHA-256 of its bytes, or why it is not kept.
+2. Say it, with `chat.say`, in a `file` block: that id and size, its name,
+   its media type, and for a picture or a film how many pixels it has. A
+   picture may have a preview of up to 256 KiB, sent the same way before it,
+   for whoever is on a slow line.
+
+Whoever sees the message fetches the file with `chat.download`, from any byte
+on. A stream that was cut off may end as if it were whole, so count the bytes
+against the size, and ask for the rest from where they stopped.
+
+- Six files at once for one person and 24 in the home, sent and fetched
+  together. One more is `too_many_streams`: ask again when another is done.
+- A name or a type is what the sender says. Show a file by them; do not run
+  or open anything for them.
+- A file no message has is removed after a day or two: one that was never
+  said, or whose message was recalled, or edited to be without it. Saying it
+  then is `no_file`: send it again.
 
 ### Following
 
@@ -180,8 +205,9 @@ kuri-dot STATE
 ```
 
 STATE is a folder kuri-dot keeps everything in: the household's log
-(`household.sqlite`), chat's (`chat.sqlite`), its key, and the gateway's
-address. It pairs with the gateway once, from a back-end ticket left in STATE
+(`household.sqlite`), chat's (`chat.sqlite`), the files in chat (`files/`),
+its key, and the gateway's address. Whoever copies it copies `chat.sqlite`
+before `files/`, so that no message in the copy is without its file. It pairs with the gateway once, from a back-end ticket left in STATE
 as `gateway.ticket`, which it removes; from then on it finds the gateway by
 the address it kept.
 

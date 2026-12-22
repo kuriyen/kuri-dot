@@ -4,10 +4,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kuri_dot_chat::api::{
-    Add, Changed, Changes, ConversationView, Cursor, Direct, Edit, Event, Get, Group, Kind, List,
-    MessageView, Messages, React, Read, Recall, Remove, Say,
+    Add, Changed, Changes, ConversationView, Cursor, Direct, Download, Edit, Event, Get, Group,
+    Kind, List, MessageView, Messages, React, Read, Recall, Remove, Say, Upload,
 };
+use kuri_dot_chat::blocks::{Bytes, MAX_FILE, Picture};
 use kuri_dot_chat::chat::{Apart, MAX_ANSWER, MAX_NAMED, MAX_PAGE};
+use kuri_dot_chat::files;
 use kuri_dot_chat::store::{self, Answer, Change, Memory, Row, Store, StoreError};
 use kuri_dot_chat::{Block, Chat, Code, ConversationId, Directory, Dot, Fault, MessageId};
 
@@ -61,6 +63,7 @@ impl Directory for Apartness {
 
 struct Home {
     store: Arc<dyn Store>,
+    files: Arc<files::Memory>,
     directory: Arc<Apartness>,
     clock: Arc<AtomicU64>,
     chat: Chat,
@@ -74,9 +77,11 @@ impl Home {
     fn over(store: Arc<dyn Store>) -> Home {
         let directory = Arc::new(Apartness::default());
         let clock = Arc::new(AtomicU64::new(1));
+        let files = Arc::new(files::Memory::default());
         Home {
-            chat: chat(&store, &directory, &clock),
+            chat: chat(&store, &files, &directory, &clock),
             store,
+            files,
             directory,
             clock,
         }
@@ -84,7 +89,7 @@ impl Home {
 
     /// Another server over the same store, as after a restart or beside it.
     fn another(&self) -> Chat {
-        chat(&self.store, &self.directory, &self.clock)
+        chat(&self.store, &self.files, &self.directory, &self.clock)
     }
 
     async fn group(&self, by: &str, members: &[&str]) -> ConversationId {
@@ -105,11 +110,15 @@ impl Home {
     }
 }
 
-fn chat(store: &Arc<dyn Store>, directory: &Arc<Apartness>, clock: &Arc<AtomicU64>) -> Chat {
+fn chat(
+    store: &Arc<dyn Store>,
+    files: &Arc<files::Memory>,
+    directory: &Arc<Apartness>,
+    clock: &Arc<AtomicU64>,
+) -> Chat {
     let clock = clock.clone();
-    Chat::new(store.clone(), directory.clone(), move || {
-        clock.fetch_add(1, Ordering::SeqCst)
-    })
+    let clock = move || clock.fetch_add(1, Ordering::SeqCst);
+    Chat::new(store.clone(), files.clone(), directory.clone(), clock)
 }
 
 fn group(name: &str, members: &[&str]) -> Group {
@@ -1121,4 +1130,220 @@ async fn an_entry_that_does_not_read_stops_its_conversation_alone() {
         let (told, _) = updates(chat, "bo", &start).await;
         assert_eq!((told.len(), &told[0].id), (1, &direct));
     }
+}
+
+/// A file of `size` bytes; `n` tells it from others.
+fn bytes(n: u8, size: u64) -> Bytes {
+    Bytes {
+        file: format!("{n:064x}").parse().unwrap(),
+        size,
+    }
+}
+
+fn photo(Bytes { file, size }: Bytes, preview: Option<Bytes>) -> Block {
+    Block::File {
+        file,
+        size,
+        name: "a.jpg".into(),
+        media: "image/jpeg".into(),
+        picture: Some(Picture {
+            width: 4,
+            height: 3,
+            preview,
+        }),
+    }
+}
+
+impl Home {
+    async fn say_photo(
+        &self,
+        to: &ConversationId,
+        name: &str,
+        photo: Block,
+    ) -> Result<MessageView, Fault> {
+        let say = Say {
+            blocks: vec![photo],
+            ..say(to, name, "")
+        };
+        self.chat.say(&dot("ana"), say).await
+    }
+
+    async fn may_download(
+        &self,
+        who: &str,
+        of: &ConversationId,
+        message: &str,
+        file: &Bytes,
+    ) -> Result<(), Fault> {
+        let ask = Download {
+            conversation: of.clone(),
+            message: id(message),
+            file: file.file.clone(),
+            offset: 0,
+        };
+        self.chat.may_download(&dot(who), &ask).await
+    }
+
+    async fn has(&self, of: &ConversationId, file: &Bytes) -> bool {
+        use files::Files;
+        self.files.size(of, &file.file).await.unwrap().is_some()
+    }
+}
+
+#[tokio::test]
+async fn a_message_has_a_file_that_is_here() {
+    let home = Home::new();
+    let group = home.group("ana", &["bo"]).await;
+    let (large, small) = (bytes(1, 900), bytes(2, 30));
+    let both = || photo(large.clone(), Some(small.clone()));
+
+    let refused = home.say_photo(&group, "m", both()).await.unwrap_err();
+    assert_eq!(refused.code, Code::NoFile);
+    home.files.put(&group, &large);
+    let refused = home.say_photo(&group, "m", both()).await.unwrap_err();
+    assert_eq!(refused.code, Code::NoFile, "the preview is not");
+    home.files.put(&group, &small);
+    let lie = photo(bytes(1, 901), None);
+    let refused = home.say_photo(&group, "m", lie).await.unwrap_err();
+    assert_eq!(refused.code, Code::BadContent);
+    let said = home.say_photo(&group, "m", both()).await.unwrap();
+    assert_eq!(said.blocks, [both()]);
+
+    // Another conversation of the same people does not have it.
+    let with = Direct { with: dot("bo") };
+    let other = home.chat.direct(&dot("ana"), with).await.unwrap().id;
+    let refused = home.say_photo(&other, "n", both()).await.unwrap_err();
+    assert_eq!(refused.code, Code::NoFile);
+}
+
+#[tokio::test]
+async fn a_file_is_for_whoever_sees_its_message() {
+    let home = Home::new();
+    let group = home.group("ana", &["bo"]).await;
+    let (large, small, other) = (bytes(1, 900), bytes(2, 30), bytes(3, 1));
+    home.files.put(&group, &large);
+    home.files.put(&group, &small);
+    let both = photo(large.clone(), Some(small.clone()));
+    home.say_photo(&group, "m", both).await.unwrap();
+    home.say(&group, "ana", "words").await;
+    let add = Add {
+        conversation: group.clone(),
+        id: id("a"),
+        members: vec![dot("cy")],
+    };
+    home.chat.add(&dot("ana"), add).await.unwrap();
+
+    home.may_download("bo", &group, "m", &large).await.unwrap();
+    home.may_download("bo", &group, "m", &small).await.unwrap();
+    let refused = |who, message, file| {
+        let home = &home;
+        let group = &group;
+        async move {
+            let asked = home.may_download(who, group, message, file).await;
+            asked.unwrap_err().code
+        }
+    };
+    assert_eq!(refused("bo", "words", &large).await, Code::NotFound);
+    assert_eq!(refused("bo", "m", &other).await, Code::NotFound);
+    assert_eq!(
+        refused("cy", "m", &large).await,
+        Code::NotFound,
+        "from before"
+    );
+    assert_eq!(refused("di", "m", &large).await, Code::NotFound);
+
+    // An edit may leave a file out, and a recall leaves them all out.
+    let edit = |name: &str, blocks| Edit {
+        conversation: group.clone(),
+        id: id(name),
+        message: id("m"),
+        blocks,
+    };
+    let less = edit("e1", vec![photo(large.clone(), None)]);
+    home.chat.edit(&dot("ana"), less).await.unwrap();
+    home.may_download("bo", &group, "m", &large).await.unwrap();
+    assert_eq!(refused("bo", "m", &small).await, Code::NotFound);
+    let more = edit("e2", vec![photo(other.clone(), None)]);
+    let not_here = home.chat.edit(&dot("ana"), more).await.unwrap_err();
+    assert_eq!(not_here.code, Code::NoFile);
+    let recall = Recall {
+        conversation: group.clone(),
+        id: id("r"),
+        message: id("m"),
+    };
+    home.chat.recall(&dot("ana"), recall).await.unwrap();
+    assert_eq!(refused("bo", "m", &large).await, Code::NotFound);
+}
+
+#[tokio::test]
+async fn who_may_not_say_it_may_not_send_a_file_for_it() {
+    let home = Home::new();
+    let group = home.group("ana", &["bo"]).await;
+    let may = |who: &str, conversation: &ConversationId, size| {
+        let ask = Upload {
+            conversation: conversation.clone(),
+            size,
+        };
+        let (home, who) = (&home, dot(who));
+        async move { home.chat.may_upload(&who, &ask).await.map_err(|f| f.code) }
+    };
+    assert_eq!(may("bo", &group, MAX_FILE).await, Ok(()));
+    assert_eq!(may("bo", &group, MAX_FILE + 1).await, Err(Code::TooLarge));
+    assert_eq!(may("cy", &group, 1).await, Err(Code::NotFound));
+    let with = Direct { with: dot("bo") };
+    let direct = home.chat.direct(&dot("ana"), with).await.unwrap().id;
+    assert_eq!(may("ana", &direct, 1).await, Ok(()));
+    home.directory.part("ana", "bo");
+    assert_eq!(may("ana", &direct, 1).await, Err(Code::Unreachable));
+    assert_eq!(may("ana", &group, 1).await, Ok(()), "a group outlives it");
+}
+
+#[tokio::test]
+async fn a_sweep_takes_what_no_message_has() {
+    let home = Home::new();
+    let group = home.group("ana", &["bo"]).await;
+    let (kept, preview, recalled, never, new) = (
+        bytes(1, 1),
+        bytes(2, 1),
+        bytes(3, 1),
+        bytes(4, 1),
+        bytes(5, 1),
+    );
+    for file in [&kept, &preview, &recalled, &never] {
+        home.files.put(&group, file);
+    }
+    let first = photo(kept.clone(), Some(preview.clone()));
+    home.say_photo(&group, "m1", first).await.unwrap();
+    let second = photo(recalled.clone(), None);
+    home.say_photo(&group, "m2", second.clone()).await.unwrap();
+    // Not in the logs, so nothing is known of it.
+    let elsewhere = ConversationId::direct(&dot("x"), &dot("y"));
+    home.files.put(&elsewhere, &never);
+    let recall = Recall {
+        conversation: group.clone(),
+        id: id("r"),
+        message: id("m2"),
+    };
+    home.chat.recall(&dot("ana"), recall).await.unwrap();
+
+    home.chat.sweep().await.unwrap();
+    assert!(home.has(&group, &never).await, "too soon");
+    home.files.age();
+    home.files.put(&group, &new);
+    // A server that has just started knows as much.
+    home.another().sweep().await.unwrap();
+    for (file, there) in [
+        (&kept, true),
+        (&preview, true),
+        (&recalled, false),
+        (&never, false),
+        (&new, true),
+    ] {
+        assert_eq!(home.has(&group, file).await, there, "{file:?}");
+    }
+    assert!(home.has(&elsewhere, &never).await);
+    // Said again as it was, it is the message it was, whatever became of
+    // the file.
+    let again = home.say_photo(&group, "m2", second).await.unwrap();
+    assert!(again.recalled);
 }

@@ -41,15 +41,23 @@ pub enum Code {
     /// everything again.
     ResumeExpired,
     /// The asker follows from too many places at once, and this one was
-    /// closed for a newer. Said by the host, which alone keeps count.
+    /// closed for a newer; or sends and fetches too many files at once, and
+    /// this one waits until another is done. Said by the host, which alone
+    /// keeps count.
     TooManyStreams,
+    /// The bytes of a file are not here: it was never sent to this
+    /// conversation, or so long before the message that it was removed.
+    /// Sent again, it is there.
+    NoFile,
+    /// The file is larger than one may be.
+    TooLarge,
     /// Chat's own storage failed. Asked again under the same id, a write is
     /// still written once.
     Storage,
 }
 
 /// Every code, for tests and documentation.
-pub const CODES: [Code; 17] = [
+pub const CODES: [Code; 19] = [
     Code::NotMember,
     Code::BadId,
     Code::BadContent,
@@ -66,6 +74,8 @@ pub const CODES: [Code; 17] = [
     Code::BadRequest,
     Code::ResumeExpired,
     Code::TooManyStreams,
+    Code::NoFile,
+    Code::TooLarge,
     Code::Storage,
 ];
 
@@ -89,6 +99,8 @@ impl Code {
             Code::BadRequest => "bad_request",
             Code::ResumeExpired => "resume_expired",
             Code::TooManyStreams => "too_many_streams",
+            Code::NoFile => "no_file",
+            Code::TooLarge => "too_large",
             Code::Storage => "storage",
         }
     }

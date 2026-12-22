@@ -15,14 +15,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use kuri_dot_chat::api::{self, Cursor, Event};
+use kuri_dot_chat::blocks::{Bytes, Picture};
 use kuri_dot_chat::fault::CODES;
 use kuri_dot_chat::{Block, ConversationId, Dot, Fault, MessageId};
 use kuri_link::{AppError, Caller, Duplex, NodeKey, Origin, Service, Value, from_value, to_value};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::io::{AsyncReadExt, DuplexStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 use crate::chat::*;
+use crate::files::Folder;
 use crate::household::Change;
 use crate::logs::Logs;
 use crate::service::{Dot as Books, WriteArgs};
@@ -86,6 +88,8 @@ struct Home {
     changes: u64,
     chat: Arc<ChatService>,
     samples: Samples,
+    /// Where the files are, until this is dropped.
+    _files: tempfile::TempDir,
 }
 
 impl Home {
@@ -95,12 +99,15 @@ impl Home {
         let clock = AtomicU64::new(START);
         let clock = move || clock.fetch_add(1000, Ordering::Relaxed);
         let logs = Arc::new(Logs::in_memory());
-        let chat = ChatService::with_clock(logs, household.residents(), clock);
+        let dir = tempfile::tempdir().unwrap();
+        let files = Folder::open(dir.path()).unwrap();
+        let chat = ChatService::with_clock(logs, files, household.residents(), clock);
         let mut home = Home {
             household,
             changes: 0,
             chat: Arc::new(chat),
             samples: Samples::new(),
+            _files: dir,
         };
         for person in ["ana", "bo", "cy"] {
             home.change(Change::AddPerson {
@@ -167,10 +174,26 @@ impl Home {
     }
 
     async fn follow(&mut self, name: &str, case: &str, after: Option<Cursor>) -> Heard {
-        let args = to_value(&api::Follow { after }).unwrap();
-        self.keep(format!("follow.args{case}.cbor"), cbor(&args));
+        let stream = self.open(name, FOLLOW, case, &api::Follow { after }).await;
+        Heard {
+            stream,
+            bytes: Vec::new(),
+        }
+    }
+
+    /// Opens a stream as `name` and keeps what it was asked with.
+    async fn open(
+        &mut self,
+        name: &str,
+        method: &str,
+        case: &str,
+        args: &impl Serialize,
+    ) -> DuplexStream {
+        let args = to_value(args).unwrap();
+        let short = method.strip_prefix("chat.").unwrap();
+        self.keep(format!("{short}.args{case}.cbor"), cbor(&args));
         let opened = self.chat.clone();
-        let opened = opened.accept_open(who(name), FOLLOW.into(), args).await;
+        let opened = opened.accept_open(who(name), method.into(), args).await;
         let Ok(run) = opened else {
             panic!("not opened: {:?}", opened.err())
         };
@@ -180,10 +203,7 @@ impl Home {
             send: Box::new(send),
             recv: Box::new(recv),
         }));
-        Heard {
-            stream: ours,
-            bytes: Vec::new(),
-        }
+        ours
     }
 }
 
@@ -378,6 +398,78 @@ async fn calls(home: &mut Home) -> (ConversationId, ConversationId) {
     (direct.id, group.id)
 }
 
+/// ana sends a picture and a preview of it, and says it; bo fetches it, and
+/// fetches the end of it once more.
+async fn files(home: &mut Home, group: &ConversationId) {
+    let mut kept = Vec::new();
+    for (case, bytes) in [("", "the picture"), (".preview", "a preview")] {
+        let ask = api::Upload {
+            conversation: group.clone(),
+            size: bytes.len() as u64,
+        };
+        let mut stream = home.open("ana", UPLOAD, case, &ask).await;
+        stream.write_all(bytes.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        match ciborium::from_reader(&answer[..]).unwrap() {
+            api::Uploaded::Kept { file, size } => kept.push(Bytes { file, size }),
+            refused => panic!("{refused:?}"),
+        }
+        home.keep(format!("upload.sent{case}.bin"), bytes.into());
+        home.keep(format!("upload.reply{case}.cbor"), answer);
+    }
+    let short = api::Upload {
+        conversation: group.clone(),
+        size: 9,
+    };
+    let mut stream = home.open("ana", UPLOAD, ".short", &short).await;
+    stream.write_all(b"cut").await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    home.keep("upload.reply.short.cbor".into(), answer);
+
+    let [picture, preview] = &kept[..] else {
+        unreachable!("two were sent")
+    };
+    let blocks = vec![
+        words("山頂"),
+        Block::File {
+            file: picture.file.clone(),
+            size: picture.size,
+            name: "山頂.jpg".into(),
+            media: "image/jpeg".into(),
+            picture: Some(Picture {
+                width: 4000,
+                height: 3000,
+                preview: Some(preview.clone()),
+            }),
+        },
+        Block::File {
+            file: preview.file.clone(),
+            size: preview.size,
+            name: "路線.pdf".into(),
+            media: "application/pdf".into(),
+            picture: None,
+        },
+    ];
+    let said = say(group, "m6", blocks);
+    let _: api::MessageView = home.ask("ana", SAY, ".files", &said).await;
+    for (case, offset) in [("", 0), (".rest", 4)] {
+        let ask = api::Download {
+            conversation: group.clone(),
+            message: id("m6"),
+            file: picture.file.clone(),
+            offset,
+        };
+        let mut stream = home.open("bo", DOWNLOAD, case, &ask).await;
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await.unwrap();
+        home.keep(format!("download.stream{case}.bin"), bytes);
+    }
+}
+
 /// bo follows: is told of what is said, hears nothing for a while, is taken
 /// out of the group, and then out of the household.
 async fn stream(home: &mut Home, direct: &ConversationId, group: &ConversationId) {
@@ -474,9 +566,12 @@ fn kept() -> Samples {
 async fn samples_are_what_chat_says() {
     let mut home = Home::new();
     let (direct, group) = calls(&mut home).await;
-    tokio::time::timeout(Duration::from_secs(600), stream(&mut home, &direct, &group))
-        .await
-        .expect("the stream says all of it");
+    tokio::time::timeout(Duration::from_secs(600), async {
+        files(&mut home, &group).await;
+        stream(&mut home, &direct, &group).await;
+    })
+    .await
+    .expect("the streams say all of it");
     let faults = CODES.map(|code| text(&Fault::new(code, "what is said to people").to_string()));
     home.keep("faults.cbor".into(), cbor(&Value::Array(faults.to_vec())));
     later(&mut home);
@@ -488,8 +583,11 @@ async fn samples_are_what_chat_says() {
             samples.contains_key(&format!("{short}.args.cbor")),
             "{method}"
         );
-        let reply = format!("{short}.reply.cbor");
-        assert!(method == FOLLOW || samples.contains_key(&reply), "{method}");
+        let reply = match method {
+            FOLLOW | DOWNLOAD => format!("{short}.stream.bin"),
+            _ => format!("{short}.reply.cbor"),
+        };
+        assert!(samples.contains_key(&reply), "{method}");
     }
     for kind in KINDS {
         assert!(samples.contains_key(&format!("follow.event.{kind}.cbor")));

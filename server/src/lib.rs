@@ -5,6 +5,7 @@
 
 pub mod chat;
 pub mod fault;
+pub mod files;
 pub mod follow;
 pub mod household;
 pub mod logs;
@@ -12,3 +13,4 @@ pub mod logs;
 mod samples;
 pub mod service;
 pub mod store;
+pub mod transfer;

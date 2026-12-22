@@ -23,10 +23,11 @@
 //! Each other method takes and answers with the type of its name in
 //! [`kuri_dot_chat::api`].
 
+use std::io::{Seek, SeekFrom};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use kuri_dot_chat::api::{Event, Follow};
+use kuri_dot_chat::api::{Download, Event, Follow, Upload};
 use kuri_dot_chat::chat::Apart;
 use kuri_dot_chat::store::Answer;
 use kuri_dot_chat::{Chat, Code, Directory, Dot, Fault, Store, StoreError};
@@ -34,9 +35,11 @@ use kuri_link::{AppError, BoxFuture, Caller, OpenHandler, Role, Service, Value, 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::files::Folder;
 use crate::follow::{self, Streams};
 use crate::household::{Display, Household, Name};
 use crate::service::Residents;
+use crate::transfer::{self, Transfers};
 
 /// The Kuri Link application chat is served as.
 pub const APP: &str = "chat";
@@ -55,15 +58,21 @@ pub const RECALL: &str = "chat.recall";
 pub const REACT: &str = "chat.react";
 pub const READ: &str = "chat.read";
 pub const CHANGES: &str = "chat.changes";
-/// The only one that is opened, not called: see [`crate::follow`].
+/// These three are opened and not called. For the first see
+/// [`crate::follow`], for the others [`crate::transfer`].
 pub const FOLLOW: &str = "chat.follow";
+pub const UPLOAD: &str = "chat.upload";
+pub const DOWNLOAD: &str = "chat.download";
 
 /// Every method, each a member's: for whoever pairs a device to widen or
 /// narrow what it may call.
-pub const METHODS: [&str; 15] = [
+pub const METHODS: [&str; 17] = [
     PEOPLE, DIRECT, GROUP, ADD, REMOVE, GET, LIST, MESSAGES, SAY, EDIT, RECALL, REACT, READ,
-    CHANGES, FOLLOW,
+    CHANGES, FOLLOW, UPLOAD, DOWNLOAD,
 ];
+
+/// How often the files no message has are cleared away.
+const SWEEP: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What [`PEOPLE`] answers with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,32 +106,103 @@ pub struct OneAgent {
 #[serde(deny_unknown_fields)]
 struct Nothing {}
 
+/// What opening a stream comes to.
+type Opened = Result<OpenHandler, AppError>;
+
 /// Chat, served to the home.
 #[derive(Debug)]
 pub struct ChatService {
-    chat: Chat,
+    chat: Arc<Chat>,
+    files: Folder,
     residents: Residents,
     streams: Streams,
+    transfers: Transfers,
 }
 
 impl ChatService {
-    /// Chat with its logs in `store`, for the people `residents` knows.
-    pub fn new(store: Arc<dyn Store>, residents: Residents) -> ChatService {
-        ChatService::with_clock(store, residents, now)
+    /// Chat with its logs in `store` and its files in `files`, for the
+    /// people `residents` knows.
+    pub fn new(store: Arc<dyn Store>, files: Folder, residents: Residents) -> ChatService {
+        ChatService::with_clock(store, files, residents, now)
     }
 
     /// As [`ChatService::new`], with `clock` for the time in Unix
     /// milliseconds.
     pub fn with_clock(
         store: Arc<dyn Store>,
+        files: Folder,
         residents: Residents,
         clock: impl Fn() -> u64 + Send + Sync + 'static,
     ) -> ChatService {
+        let home = Arc::new(Home(residents.clone()));
         ChatService {
-            chat: Chat::new(store, Arc::new(Home(residents.clone())), clock),
+            chat: Arc::new(Chat::new(store, Arc::new(files.clone()), home, clock)),
+            files,
             residents,
             streams: Streams::default(),
+            transfers: Transfers::default(),
         }
+    }
+
+    /// Clears away the files no message has, now and then, for as long as it
+    /// is run beside the service.
+    pub fn sweeping(&self) -> impl Future<Output = ()> + Send + use<> {
+        let chat = self.chat.clone();
+        async move {
+            loop {
+                if let Err(fault) = chat.sweep().await {
+                    eprintln!("clearing away files: {fault}");
+                }
+                tokio::time::sleep(SWEEP).await;
+            }
+        }
+    }
+
+    async fn follow(self: Arc<Self>, caller: Caller, me: Dot, args: Value) -> Opened {
+        let Follow { after } = decode(args)?;
+        // Asked before the stream is accepted: a cursor that is no good is
+        // refused, as a call would be.
+        let updates = self.chat.updates(&me, after.as_ref()).await;
+        let updates = updates.map_err(failed)?;
+        let cursor = after.unwrap_or_else(|| updates.after.clone());
+        let first = (Event::Ready { cursor }, updates);
+        let place = self.streams.open(&me);
+        Ok(Box::new(move |duplex| {
+            Box::pin(async move {
+                let admitted = || async { self.who(&caller).await.map(|_| ()) };
+                follow::follow(&self.chat, &me, first, place, duplex, admitted).await;
+            })
+        }))
+    }
+
+    async fn upload(self: Arc<Self>, me: Dot, args: Value) -> Opened {
+        let ask: Upload = decode(args)?;
+        self.chat.may_upload(&me, &ask).await.map_err(failed)?;
+        let place = self.transfers.begin(&me).map_err(failed)?;
+        let file = self.files.begin().await.map_err(storage)?;
+        Ok(Box::new(move |duplex| {
+            Box::pin(async move { transfer::take(&self.files, &ask, file, duplex, place).await })
+        }))
+    }
+
+    async fn download(self: Arc<Self>, me: Dot, args: Value) -> Opened {
+        let ask: Download = decode(args)?;
+        self.chat.may_download(&me, &ask).await.map_err(failed)?;
+        let place = self.transfers.begin(&me).map_err(failed)?;
+        let found = self.files.read(&ask.conversation, &ask.file).await;
+        let refused = |code, why: String| failed(Fault::new(code, why));
+        let Some((mut file, size)) = found.map_err(storage)? else {
+            return Err(refused(Code::NoFile, format!("{} is lost", ask.file)));
+        };
+        if ask.offset > size {
+            let why = format!("byte {} is past the end, {size}", ask.offset);
+            return Err(refused(Code::BadRequest, why));
+        }
+        // This moves no disk: it only says where the next read begins.
+        file.seek(SeekFrom::Start(ask.offset)).map_err(storage)?;
+        Ok(Box::new(move |duplex| {
+            Box::pin(transfer::give(file, duplex, place))
+        }))
     }
 
     /// The person or agent asking, if they are one who may.
@@ -210,27 +290,15 @@ impl Service for ChatService {
         caller: Caller,
         method: String,
         args: Value,
-    ) -> BoxFuture<'static, Result<OpenHandler, AppError>> {
+    ) -> BoxFuture<'static, Opened> {
         Box::pin(async move {
             let me = self.who(&caller).await.map_err(failed)?;
-            if method != FOLLOW {
-                return Err(AppError::NoSuchMethod(method));
+            match method.as_str() {
+                FOLLOW => self.follow(caller, me, args).await,
+                UPLOAD => self.upload(me, args).await,
+                DOWNLOAD => self.download(me, args).await,
+                _ => Err(AppError::NoSuchMethod(method)),
             }
-            let Follow { after } = decode(args)?;
-            // Asked before the stream is accepted: a cursor that is no good
-            // is refused, as a call would be.
-            let updates = self.chat.updates(&me, after.as_ref()).await;
-            let updates = updates.map_err(failed)?;
-            let cursor = after.unwrap_or_else(|| updates.after.clone());
-            let first = (Event::Ready { cursor }, updates);
-            let place = self.streams.open(&me);
-            let follow: OpenHandler = Box::new(move |duplex| {
-                Box::pin(async move {
-                    let admitted = || async { self.who(&caller).await.map(|_| ()) };
-                    follow::follow(&self.chat, &me, first, place, duplex, admitted).await;
-                })
-            });
-            Ok(follow)
         })
     }
 
@@ -399,6 +467,10 @@ fn answer<T: serde::Serialize>(answer: Result<T, Fault>) -> Result<Value, AppErr
     to_value(&answer.map_err(failed)?)
 }
 
+fn storage(e: impl std::fmt::Display) -> AppError {
+    failed(Fault::new(Code::Storage, e.to_string()))
+}
+
 fn failed(fault: Fault) -> AppError {
     AppError::Failed(fault.to_string())
 }
@@ -457,16 +529,20 @@ mod tests {
         household: Books,
         chat: Arc<ChatService>,
         written: std::cell::Cell<u64>,
+        files: tempfile::TempDir,
     }
 
     impl Home {
         fn new() -> Home {
             let household = Books::new(Box::new(Sqlite::in_memory())).unwrap();
             let logs = Arc::new(Logs::in_memory());
+            let dir = tempfile::tempdir().unwrap();
+            let files = Folder::open(dir.path()).unwrap();
             let home = Home {
-                chat: Arc::new(ChatService::new(logs, household.residents())),
+                chat: Arc::new(ChatService::new(logs, files, household.residents())),
                 household,
                 written: 0.into(),
+                files: dir,
             };
             for (person, owner) in [("ana", true), ("bo", false)] {
                 home.change(Change::AddPerson {
@@ -627,8 +703,21 @@ mod tests {
             after: Option<Cursor>,
             room: usize,
         ) -> Result<Following, Fault> {
-            let args = to_value(&Follow { after }).unwrap();
-            let accepted = self.chat.clone().accept_open(caller, FOLLOW.into(), args);
+            let ours = self.open(caller, FOLLOW, &Follow { after }, room).await?;
+            let (recv, send) = tokio::io::split(ours);
+            Ok(Following { send, recv })
+        }
+
+        /// Opens a stream, over a pipe that holds `room` bytes.
+        async fn open(
+            &self,
+            caller: Caller,
+            method: &str,
+            args: &impl serde::Serialize,
+            room: usize,
+        ) -> Result<DuplexStream, Fault> {
+            let args = to_value(args).unwrap();
+            let accepted = self.chat.clone().accept_open(caller, method.into(), args);
             let run = accepted.await.map_err(|e| match e {
                 AppError::Failed(message) => Fault::parse(&message).expect(&message),
                 other => panic!("not a fault of chat's: {other:?}"),
@@ -639,8 +728,38 @@ mod tests {
                 send: Box::new(send),
                 recv: Box::new(recv),
             }));
-            let (recv, send) = tokio::io::split(ours);
-            Ok(Following { send, recv })
+            Ok(ours)
+        }
+
+        /// ana sends `bytes`, said to be `size`.
+        async fn upload(&self, to: &ConversationId, bytes: &[u8], size: u64) -> api::Uploaded {
+            let ask = Upload {
+                conversation: to.clone(),
+                size,
+            };
+            let ana = device("ana", "app");
+            let mut stream = self.open(ana, UPLOAD, &ask, ROOM).await.unwrap();
+            // Refused halfway, it is not read to its end.
+            let _ = stream.write_all(bytes).await;
+            let _ = stream.shutdown().await;
+            let mut answer = Vec::new();
+            stream.read_to_end(&mut answer).await.unwrap();
+            ciborium::from_reader(&answer[..]).unwrap()
+        }
+
+        async fn download(&self, caller: Caller, ask: &Download) -> Result<Vec<u8>, Fault> {
+            let mut stream = self.open(caller, DOWNLOAD, ask, ROOM).await?;
+            stream.shutdown().await.unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            Ok(bytes)
+        }
+
+        /// How many files are half there.
+        fn unfinished(&self) -> usize {
+            std::fs::read_dir(self.files.path().join("tmp"))
+                .unwrap()
+                .count()
         }
 
         /// ana's direct conversation with bo.
@@ -1037,5 +1156,148 @@ mod tests {
             Err(AppError::NoSuchMethod(_))
         ));
         assert_eq!(home.chat.method_names(), METHODS);
+    }
+
+    /// A message of ana's that is one file.
+    fn a_file(to: &ConversationId, id: &str, kept: &api::Uploaded) -> api::Say {
+        let api::Uploaded::Kept { file, size } = kept else {
+            panic!("not kept: {kept:?}")
+        };
+        api::Say {
+            conversation: to.clone(),
+            id: id.parse().unwrap(),
+            blocks: vec![kuri_dot_chat::Block::File {
+                file: file.clone(),
+                size: *size,
+                name: "a.bin".into(),
+                media: "application/octet-stream".into(),
+                picture: None,
+            }],
+            reply_to: None,
+        }
+    }
+
+    fn why(refused: api::Uploaded) -> String {
+        match refused {
+            api::Uploaded::Refused { error } => error.code,
+            kept => panic!("kept: {kept:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_is_sent_said_and_fetched() {
+        let home = Home::new();
+        let direct = home.direct().await;
+        // More than is read or written at a time.
+        let bytes: Vec<u8> = (0..700_001_u32).map(|n| (n / 7) as u8).collect();
+        let kept = home.upload(&direct, &bytes, 700_001).await;
+        assert_eq!(home.upload(&direct, &bytes, 700_001).await, kept);
+        let say = a_file(&direct, "m", &kept);
+        let ana = device("ana", "app");
+        let mut ask = Download {
+            conversation: direct.clone(),
+            message: say.id.clone(),
+            file: match &kept {
+                api::Uploaded::Kept { file, .. } => file.clone(),
+                refused => panic!("{refused:?}"),
+            },
+            offset: 0,
+        };
+        let early = home.download(ana.clone(), &ask).await.unwrap_err();
+        assert_eq!(early.code, Code::NotFound, "nobody has said it");
+        home.ask(ana, SAY, &say).await.unwrap();
+
+        let bo = || device("bo", "page");
+        assert!(home.download(bo(), &ask).await.unwrap() == bytes);
+        ask.offset = 600_000;
+        assert!(home.download(bo(), &ask).await.unwrap() == bytes[600_000..]);
+        ask.offset = 700_001;
+        assert!(home.download(bo(), &ask).await.unwrap().is_empty());
+        ask.offset += 1;
+        let past = home.download(bo(), &ask).await.unwrap_err();
+        assert_eq!(past.code, Code::BadRequest);
+        ask.offset = 0;
+        let preview = home.download(device("ana", "preview"), &ask).await;
+        assert_eq!(preview.unwrap_err().code, Code::NotMember);
+
+        std::fs::remove_dir_all(home.files.path().join(direct.as_str())).unwrap();
+        let lost = home.download(bo(), &ask).await.unwrap_err();
+        assert_eq!(lost.code, Code::NoFile);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_that_does_not_come_whole_is_not_kept() {
+        let home = Home::new();
+        let direct = home.direct().await;
+        for (bytes, size) in [(&b"abc"[..], 4), (b"abc", 2), (b"", 1), (b"a", 0)] {
+            let refused = home.upload(&direct, bytes, size).await;
+            assert_eq!(why(refused), "bad_request", "{size}");
+            assert_eq!(home.unfinished(), 0);
+        }
+        let empty = home.upload(&direct, b"", 0).await;
+        assert!(matches!(empty, api::Uploaded::Kept { size: 0, .. }));
+
+        // One that stops coming is given up, and its place with it.
+        let ask = Upload {
+            conversation: direct.clone(),
+            size: 9,
+        };
+        let ana = || device("ana", "app");
+        let mut stopped = Vec::new();
+        for _ in 0..transfer::MAX_OF_ONE {
+            let mut stream = home.open(ana(), UPLOAD, &ask, ROOM).await.unwrap();
+            stream.write_all(b"abc").await.unwrap();
+            stopped.push(stream);
+        }
+        let refused = home.open(ana(), UPLOAD, &ask, ROOM).await.unwrap_err();
+        assert_eq!(refused.code, Code::TooManyStreams);
+        for stream in &mut stopped {
+            let mut answer = Vec::new();
+            stream.read_to_end(&mut answer).await.unwrap();
+            assert_eq!(
+                why(ciborium::from_reader(&answer[..]).unwrap()),
+                "bad_request"
+            );
+        }
+        assert_eq!(home.unfinished(), 0);
+        home.open(ana(), UPLOAD, &ask, ROOM).await.unwrap();
+
+        let too_large = Upload {
+            conversation: direct,
+            size: kuri_dot_chat::blocks::MAX_FILE + 1,
+        };
+        let refused = home.open(ana(), UPLOAD, &too_large, ROOM).await;
+        assert_eq!(refused.unwrap_err().code, Code::TooLarge);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_nobody_takes_is_not_waited_for() {
+        let home = Home::new();
+        let direct = home.direct().await;
+        let kept = home.upload(&direct, &[7; 100_000], 100_000).await;
+        let say = a_file(&direct, "m", &kept);
+        home.ask(device("ana", "app"), SAY, &say).await.unwrap();
+        let api::Uploaded::Kept { file, .. } = kept else {
+            unreachable!()
+        };
+        let ask = Download {
+            conversation: direct,
+            message: say.id,
+            file,
+            offset: 0,
+        };
+        let bo = || device("bo", "app");
+        let mut streams = Vec::new();
+        for _ in 0..transfer::MAX_OF_ONE {
+            streams.push(home.open(bo(), DOWNLOAD, &ask, 10).await.unwrap());
+        }
+        let refused = home.open(bo(), DOWNLOAD, &ask, 10).await.unwrap_err();
+        assert_eq!(refused.code, Code::TooManyStreams);
+        tokio::time::sleep(transfer::STALL * 2).await;
+        home.open(bo(), DOWNLOAD, &ask, 10).await.unwrap();
+        // Cut off, it is short, and may not look it.
+        let mut some = Vec::new();
+        streams[0].read_to_end(&mut some).await.unwrap();
+        assert!(some.len() < 100_000);
     }
 }

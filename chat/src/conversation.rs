@@ -15,12 +15,13 @@
 //! - A message is edited or recalled by whoever wrote it. Once recalled it
 //!   is not edited, and it can still be answered: the answers were said.
 //! - Anyone in it reacts to a message, once with each emoji, and takes that
-//!   back. A recall takes a message's reactions with its words.
+//!   back. A recall takes a message's reactions with its words, and its
+//!   files.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
-use crate::blocks::{self, Block, Mentions};
+use crate::blocks::{self, Block, Bytes, Mentions};
 use crate::entry::{Entry, Fact};
 use crate::fault::{Code, Fault};
 use crate::id::{Dot, MessageId};
@@ -85,6 +86,8 @@ pub struct Message {
     /// `None` for a message that answers nothing.
     pub thread: Option<MessageId>,
     pub mentions: Mentions,
+    /// The files it has now.
+    pub files: BTreeSet<Bytes>,
     /// The number of the entry that holds its words now, its own or its
     /// last edit's; `None` once it is recalled.
     pub words: Option<u64>,
@@ -331,6 +334,7 @@ impl Conversation {
                         reply_to: reply_to.clone(),
                         thread,
                         mentions: Mentions::of(blocks),
+                        files: blocks::files(blocks),
                         words: Some(number),
                         edits: 0,
                         edited_at: None,
@@ -342,6 +346,7 @@ impl Conversation {
                 let message = self.messages.get_mut(message).expect("checked");
                 message.words = Some(number);
                 message.mentions = Mentions::of(blocks);
+                message.files = blocks::files(blocks);
                 message.edits += 1;
                 message.edited_at = Some(entry.at);
             }
@@ -349,6 +354,7 @@ impl Conversation {
                 let message = self.messages.get_mut(message).expect("checked");
                 message.words = None;
                 message.mentions = Mentions::default();
+                message.files = BTreeSet::new();
                 message.reactions = Vec::new();
             }
             Fact::Reacted { message, emoji, on } => {
@@ -408,6 +414,11 @@ impl Conversation {
     /// The message, if `reader` sees it.
     pub fn message(&self, reader: &Dot, id: &MessageId) -> Result<&Message, Fault> {
         self.seen(self.since(reader)?, id)
+    }
+
+    /// The files of every message as it is now.
+    pub fn files(&self) -> impl Iterator<Item = &Bytes> {
+        self.messages.values().flat_map(|message| &message.files)
     }
 
     /// The last message `reader` sees, which is when it was last active.

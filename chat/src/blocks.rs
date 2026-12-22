@@ -1,10 +1,12 @@
 //! What a message says: a list of blocks, not a text with marks in it, so
 //! nothing a person types can turn into a mention or a link by itself.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::fault::{Code, Fault};
-use crate::id::Dot;
+use crate::id::{Dot, FileId};
 
 /// The most blocks in one message.
 pub const MAX_BLOCKS: usize = 100;
@@ -37,6 +39,114 @@ pub enum Block {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
     },
+    /// A file, whose bytes were sent to the conversation before.
+    File {
+        file: FileId,
+        /// How many bytes it has.
+        size: u64,
+        /// What it was called where it came from. A name and never a path,
+        /// and nothing hidden in it that would make it read as another.
+        name: String,
+        /// What the sender says it is: `image/jpeg`, or
+        /// `application/octet-stream` if they cannot tell. A client goes by
+        /// it to choose how to show the file, and never runs it for it.
+        media: String,
+        /// For a picture or a film: how to show it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        picture: Option<Picture>,
+    },
+}
+
+/// What is known of a picture before its bytes are there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Picture {
+    /// Its size in pixels, the way up it is shown, so that its place can be
+    /// kept.
+    pub width: u32,
+    pub height: u32,
+    /// A small picture of it to show first, for whoever is on a slow line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<Bytes>,
+}
+
+/// Bytes that were sent to a conversation.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bytes {
+    pub file: FileId,
+    pub size: u64,
+}
+
+/// The most bytes of one file.
+pub const MAX_FILE: u64 = 1 << 30;
+
+/// The most bytes of a preview.
+pub const MAX_PREVIEW: u64 = 256 * 1024;
+
+/// The longest name of a file, in bytes: what a disk takes.
+pub const MAX_FILE_NAME: usize = 255;
+
+/// The longest side of a picture, in pixels.
+pub const MAX_SIDE: u32 = 100_000;
+
+/// All the files the blocks name, previews among them, each once.
+pub fn files(blocks: &[Block]) -> BTreeSet<Bytes> {
+    let mut files = BTreeSet::new();
+    for block in blocks {
+        if let Block::File {
+            file,
+            size,
+            picture,
+            ..
+        } = block
+        {
+            files.insert(Bytes {
+                file: file.clone(),
+                size: *size,
+            });
+            files.extend(picture.iter().filter_map(|p| p.preview.clone()));
+        }
+    }
+    files
+}
+
+fn check_file(name: &str, media: &str, picture: Option<&Picture>) -> Result<(), String> {
+    // Those that turn the direction of what follows: with one, a program
+    // can be made to read as a picture.
+    let turns = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let odd = |c: char| c.is_control() || c == '/' || c == '\\' || turns(c);
+    if name.trim().is_empty()
+        || name.len() > MAX_FILE_NAME
+        || matches!(name, "." | "..")
+        || name.chars().any(odd)
+    {
+        return Err(format!("{name:?} is not a file's name"));
+    }
+    let word = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"!#$&^_.+-".contains(&b))
+    };
+    let known = media.split_once('/');
+    if media.len() > 100 || !known.is_some_and(|(kind, of)| word(kind) && word(of)) {
+        return Err(format!("{media:?} is not a media type"));
+    }
+    if let Some(Picture {
+        width,
+        height,
+        preview,
+    }) = picture
+    {
+        let fits = 1..=MAX_SIDE;
+        if !fits.contains(width) || !fits.contains(height) {
+            return Err(format!("{width} by {height} is no picture's size"));
+        }
+        if preview.as_ref().is_some_and(|p| p.size > MAX_PREVIEW) {
+            return Err(format!("the preview is over {MAX_PREVIEW} bytes"));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses blocks that break a rule. That a mentioned dot is in the
@@ -67,6 +177,16 @@ pub fn check(blocks: &[Block]) -> Result<(), Fault> {
                     .any(|c| c.is_control() || c.is_whitespace()) =>
             {
                 return bad(format!("{language:?} is not a language's name"));
+            }
+            Block::File {
+                name,
+                media,
+                picture,
+                ..
+            } => {
+                if let Err(why) = check_file(name, media, picture.as_ref()) {
+                    return bad(why);
+                }
             }
             _ => {}
         }
@@ -235,5 +355,84 @@ mod tests {
         assert_eq!(serde_json::to_string(&blocks).unwrap(), json);
         assert_eq!(serde_json::from_str::<Vec<Block>>(json).unwrap(), blocks);
         assert!(serde_json::from_str::<Block>(r#"{"type":"video"}"#).is_err());
+    }
+
+    fn file(name: &str, media: &str, picture: Option<Picture>) -> Block {
+        Block::File {
+            file: "0".repeat(64).parse().unwrap(),
+            size: 3,
+            name: name.into(),
+            media: media.into(),
+            picture,
+        }
+    }
+
+    #[test]
+    fn a_file_alone_says_something_and_has_a_name() {
+        for good in ["a", "週末 爬山.jpg", ".profile", "a..b", &"a".repeat(255)] {
+            check(&[file(good, "image/jpeg", None)]).unwrap();
+        }
+        for bad in [
+            "",
+            " ",
+            ".",
+            "..",
+            "a/b",
+            "..\\b",
+            "a\nb",
+            "photo\u{202e}gpj.exe",
+            &"a".repeat(256),
+        ] {
+            let refused = check(&[file(bad, "image/jpeg", None)]).unwrap_err();
+            assert_eq!(refused.code, Code::BadContent, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_is_of_one_type() {
+        for good in ["application/octet-stream", "image/svg+xml", "x/y"] {
+            check(&[file("a", good, None)]).unwrap();
+        }
+        for bad in [
+            "",
+            "image",
+            "image/",
+            "/a",
+            "a/b/c",
+            "Image/PNG",
+            "a/b; c=d",
+        ] {
+            assert!(check(&[file("a", bad, None)]).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_picture_has_a_size_and_a_small_preview() {
+        let picture = |width, height, size| {
+            let preview = Some(Bytes {
+                file: "1".repeat(64).parse().unwrap(),
+                size,
+            });
+            file(
+                "a",
+                "image/png",
+                Some(Picture {
+                    width,
+                    height,
+                    preview,
+                }),
+            )
+        };
+        let good = picture(1, MAX_SIDE, MAX_PREVIEW);
+        check(std::slice::from_ref(&good)).unwrap();
+        let named = files(&[good.clone(), text("a"), good]);
+        assert_eq!(named.len(), 2, "the file and its preview, each once");
+        for bad in [
+            picture(0, 1, 1),
+            picture(1, MAX_SIDE + 1, 1),
+            picture(1, 1, MAX_PREVIEW + 1),
+        ] {
+            assert!(check(&[bad]).is_err());
+        }
     }
 }
