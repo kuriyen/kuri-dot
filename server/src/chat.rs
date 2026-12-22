@@ -11,9 +11,12 @@
 //! a preview page runs changes nobody has agreed to yet, and may call what
 //! merely reads. It must not read what the home says to one another.
 //!
-//! **Whom.** Everyone in the household may reach everyone in it.
+//! **Whom.** Everyone in the household may reach everyone in it, its agents
+//! included, but for minors: they reach agents once an owner has said that
+//! they may. [`PEOPLE`] says who that is, and is answered here; it is the
+//! household's to know, not chat's.
 //!
-//! Each method takes and answers with the type of its name in
+//! Each other method takes and answers with the type of its name in
 //! [`kuri_dot_chat::api`].
 
 use std::sync::Arc;
@@ -25,13 +28,16 @@ use kuri_dot_chat::store::Answer;
 use kuri_dot_chat::{Chat, Code, Directory, Dot, Fault, Store, StoreError};
 use kuri_link::{AppError, BoxFuture, Caller, OpenHandler, Role, Service, Value, to_value};
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::follow::{self, Streams};
+use crate::household::{Display, Household, Name};
 use crate::service::Residents;
 
 /// The Kuri Link application chat is served as.
 pub const APP: &str = "chat";
 
+pub const PEOPLE: &str = "chat.people";
 pub const DIRECT: &str = "chat.direct";
 pub const GROUP: &str = "chat.group";
 pub const ADD: &str = "chat.add";
@@ -50,10 +56,40 @@ pub const FOLLOW: &str = "chat.follow";
 
 /// Every method, each a member's: for whoever pairs a device to widen or
 /// narrow what it may call.
-pub const METHODS: [&str; 14] = [
-    DIRECT, GROUP, ADD, REMOVE, GET, LIST, MESSAGES, SAY, EDIT, RECALL, REACT, READ, CHANGES,
-    FOLLOW,
+pub const METHODS: [&str; 15] = [
+    PEOPLE, DIRECT, GROUP, ADD, REMOVE, GET, LIST, MESSAGES, SAY, EDIT, RECALL, REACT, READ,
+    CHANGES, FOLLOW,
 ];
+
+/// What [`PEOPLE`] answers with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct People {
+    pub me: OnePerson,
+    /// The others in the household, by name.
+    pub people: Vec<OnePerson>,
+    /// The agents the asker may reach, by name.
+    pub agents: Vec<OneAgent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnePerson {
+    pub dot: Dot,
+    /// What they are called; none if nothing but their name.
+    pub display: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OneAgent {
+    pub dot: Dot,
+    pub display: Option<String>,
+    /// Whose it is.
+    pub of: Dot,
+}
+
+/// [`PEOPLE`] takes nothing, said as an empty map.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Nothing {}
 
 /// Chat, served to the home.
 #[derive(Debug)]
@@ -86,11 +122,20 @@ impl ChatService {
             return Err(refused());
         }
         let dot: Dot = person.as_str().parse()?;
-        match missing(&self.residents, vec![dot.clone()]).await {
-            Ok(None) => Ok(dot),
-            Ok(Some(_)) => Err(refused()),
+        let name = dot.clone();
+        match household(&self.residents, move |h| kind(h, &name)).await {
+            // An agent has no device of a person's, whatever the claims say.
+            Ok(Some(Kind::Person { .. })) => Ok(dot),
+            Ok(_) => Err(refused()),
             Err(e) => Err(Fault::new(Code::Storage, e.to_string())),
         }
+    }
+
+    async fn people(&self, me: &Dot) -> Result<People, Fault> {
+        let me = me.clone();
+        household(&self.residents, move |h| people(h, &me))
+            .await
+            .map_err(|e| Fault::new(Code::Storage, e.to_string()))?
     }
 }
 
@@ -106,6 +151,10 @@ impl Service for ChatService {
             let me = &self.who(&caller).await.map_err(failed)?;
             let chat = &self.chat;
             match method.as_str() {
+                PEOPLE => {
+                    let Nothing {} = decode(args)?;
+                    answer(self.people(me).await)
+                }
                 DIRECT => answer(chat.direct(me, decode(args)?).await),
                 GROUP => answer(chat.group(me, decode(args)?).await),
                 ADD => answer(chat.add(me, decode(args)?).await),
@@ -163,32 +212,104 @@ struct Home(Residents);
 
 impl Directory for Home {
     fn apart<'a>(&'a self, there: &'a [Dot], new: &'a [Dot]) -> Apart<'a> {
-        Box::pin(async move {
-            let gone = missing(&self.0, new.to_vec()).await?;
-            Ok(gone.map(|gone| {
-                let other = there.first().unwrap_or(&gone).clone();
-                (gone, other)
-            }))
-        })
+        let (there, new) = (there.to_vec(), new.to_vec());
+        household(&self.0, move |h| apart(h, &there, &new))
     }
 
     fn gone<'a>(&'a self, dots: &'a [Dot]) -> Answer<'a, bool> {
-        let (residents, dots) = (self.0.clone(), dots.to_vec());
-        household(move || !dots.iter().any(|dot| residents.has(dot.as_str())))
+        let dots = dots.to_vec();
+        household(&self.0, move |h| {
+            dots.iter().all(|dot| kind(h, dot).is_none())
+        })
     }
 }
 
-/// The first of `dots` who does not live here now.
-async fn missing(residents: &Residents, dots: Vec<Dot>) -> Result<Option<Dot>, StoreError> {
-    let residents = residents.clone();
-    household(move || dots.into_iter().find(|dot| !residents.has(dot.as_str()))).await
+/// What a dot is in the household.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Person { agents: bool },
+    Agent,
+}
+
+/// What `dot` is now; none if the household has them no longer, or never
+/// had.
+fn kind(household: &Household, dot: &Dot) -> Option<Kind> {
+    let name: Name = dot.as_str().parse().ok()?;
+    let person = household.persons.get(&name).map(|member| Kind::Person {
+        agents: member.agents,
+    });
+    person.or_else(|| household.agents.get(&name).map(|_| Kind::Agent))
+}
+
+/// Whether two that are both here are kept from one another.
+fn kept_apart(a: Kind, b: Kind) -> bool {
+    matches!(
+        (a, b),
+        (Kind::Agent, Kind::Person { agents: false })
+            | (Kind::Person { agents: false }, Kind::Agent)
+    )
+}
+
+/// See [`Directory::apart`].
+fn apart(household: &Household, there: &[Dot], new: &[Dot]) -> Option<(Dot, Dot)> {
+    let mut before: Vec<(&Dot, Option<Kind>)> = there
+        .iter()
+        .map(|dot| (dot, kind(household, dot)))
+        .collect();
+    for dot in new {
+        let Some(this) = kind(household, dot) else {
+            let other = there.first().unwrap_or(dot);
+            return Some((dot.clone(), other.clone()));
+        };
+        let kept = |(_, other): &&(&Dot, Option<Kind>)| other.is_some_and(|o| kept_apart(this, o));
+        if let Some((other, _)) = before.iter().find(kept) {
+            return Some((dot.clone(), (*other).clone()));
+        }
+        before.push((dot, Some(this)));
+    }
+    None
+}
+
+fn people(household: &Household, me: &Dot) -> Result<People, Fault> {
+    let one = |name: &Name, display: &Option<Display>| {
+        Ok::<_, Fault>(OnePerson {
+            dot: name.as_str().parse()?,
+            display: display.as_ref().map(|d| d.as_str().to_owned()),
+        })
+    };
+    let (mut mine, mut others, mut reaches) = (None, Vec::new(), false);
+    for (name, member) in &household.persons {
+        let person = one(name, &member.display)?;
+        if person.dot == *me {
+            reaches = member.agents;
+            mine = Some(person);
+        } else {
+            others.push(person);
+        }
+    }
+    let agents = household.agents.iter().filter(|_| reaches);
+    let agents = agents.map(|(name, agent)| {
+        let OnePerson { dot, display } = one(name, &agent.display)?;
+        let of = agent.of.as_str().parse()?;
+        Ok(OneAgent { dot, display, of })
+    });
+    Ok(People {
+        // They were when they were let in, and may have been removed since.
+        me: mine.ok_or_else(|| Fault::new(Code::NotMember, "no longer of the household"))?,
+        people: others,
+        agents: agents.collect::<Result<_, Fault>>()?,
+    })
 }
 
 /// Asks the household off the async threads: it is locked while a change to
 /// it is written to disk.
-fn household<'a, T: Send + 'static>(ask: impl FnOnce() -> T + Send + 'static) -> Answer<'a, T> {
+fn household<'a, T: Send + 'static>(
+    residents: &Residents,
+    ask: impl FnOnce(&Household) -> T + Send + 'static,
+) -> Answer<'a, T> {
+    let residents = residents.clone();
     Box::pin(async move {
-        tokio::task::spawn_blocking(ask)
+        tokio::task::spawn_blocking(move || residents.look(ask))
             .await
             .map_err(|e| StoreError(format!("the household: the call stopped: {e}")))
     })
@@ -248,7 +369,7 @@ mod tests {
     use super::*;
     use crate::household::Change;
     use crate::logs::Logs;
-    use crate::service::{Dot as Household, WriteArgs};
+    use crate::service::{Dot as Books, WriteArgs};
     use crate::store::Sqlite;
 
     fn text(s: &str) -> Value {
@@ -272,14 +393,14 @@ mod tests {
 
     /// A household of ana, its owner, and bo, a minor, and its chat.
     struct Home {
-        household: Household,
+        household: Books,
         chat: Arc<ChatService>,
         written: std::cell::Cell<u64>,
     }
 
     impl Home {
         fn new() -> Home {
-            let household = Household::new(Box::new(Sqlite::in_memory())).unwrap();
+            let household = Books::new(Box::new(Sqlite::in_memory())).unwrap();
             let logs = Arc::new(Logs::in_memory());
             let home = Home {
                 chat: Arc::new(ChatService::new(logs, household.residents())),
@@ -652,6 +773,103 @@ mod tests {
         let mut all = Vec::new();
         stuck.recv.read_to_end(&mut all).await.unwrap();
         assert!(all.len() < 200, "{}", all.len());
+    }
+
+    #[tokio::test]
+    async fn a_minor_reaches_agents_once_an_owner_says_so() {
+        let home = Home::new();
+        let name = |s: &str| s.parse::<Name>().unwrap();
+        home.change(Change::AddAgent {
+            agent: name("helper"),
+            of: name("ana"),
+        });
+        home.change(Change::SetDisplay {
+            name: name("bo"),
+            display: Some("小博".parse().unwrap()),
+        });
+        let people = async |who: &str| -> People {
+            let none = Value::Map(vec![]);
+            let asked = home
+                .chat
+                .clone()
+                .call(device(who, "page"), PEOPLE.into(), none);
+            from_value(asked.await.unwrap()).unwrap()
+        };
+        let ana = OnePerson {
+            dot: "ana".parse().unwrap(),
+            display: None,
+        };
+        let bo = OnePerson {
+            dot: "bo".parse().unwrap(),
+            display: Some("小博".into()),
+        };
+        let helper = OneAgent {
+            dot: "helper".parse().unwrap(),
+            display: None,
+            of: "ana".parse().unwrap(),
+        };
+        let mut seen = People {
+            me: ana.clone(),
+            people: vec![bo.clone()],
+            agents: vec![helper.clone()],
+        };
+        assert_eq!(people("ana").await, seen);
+        (seen.me, seen.people, seen.agents) = (bo, vec![ana], vec![]);
+        assert_eq!(people("bo").await, seen);
+
+        // An adult reaches it; a minor does not, nor in a group of others'.
+        let direct = async |who: &str| home.ask(device(who, "app"), DIRECT, &with("helper")).await;
+        direct("ana").await.unwrap();
+        assert_eq!(code(direct("bo").await), Code::Unreachable);
+        let group = |id: &str| api::Group {
+            id: id.parse().unwrap(),
+            name: "g".into(),
+            description: String::new(),
+            members: vec!["bo".parse().unwrap(), "helper".parse().unwrap()],
+        };
+        let both = home.ask(device("ana", "app"), GROUP, &group("g1")).await;
+        assert_eq!(code(both), Code::Unreachable);
+
+        let allow = |allowed| Change::SetAgents {
+            person: name("bo"),
+            allowed,
+        };
+        home.change(allow(true));
+        seen.agents = vec![helper];
+        assert_eq!(people("bo").await, seen);
+        home.ask(device("ana", "app"), GROUP, &group("g2"))
+            .await
+            .unwrap();
+        let made: api::ConversationView = from_value(direct("bo").await.unwrap()).unwrap();
+        let say = |id: &str| api::Say {
+            conversation: made.id.clone(),
+            id: id.parse().unwrap(),
+            blocks: vec![kuri_dot_chat::Block::MentionAll {}],
+            reply_to: None,
+        };
+        home.ask(device("bo", "app"), SAY, &say("m1"))
+            .await
+            .unwrap();
+        home.change(allow(false));
+        let more = home.ask(device("bo", "app"), SAY, &say("m2")).await;
+        assert_eq!(code(more), Code::Unreachable);
+
+        // Claims that name an agent as a person are no person's.
+        let posing = home
+            .ask(device("helper", "app"), LIST, &api::List::default())
+            .await;
+        assert_eq!(code(posing), Code::NotMember);
+        home.change(Change::RemoveAgent {
+            agent: name("helper"),
+        });
+        // What was said to it is there to read, and that is all.
+        let made: api::ConversationView = from_value(direct("ana").await.unwrap()).unwrap();
+        let say = api::Say {
+            conversation: made.id,
+            ..say("m3")
+        };
+        let more = home.ask(device("ana", "app"), SAY, &say).await;
+        assert_eq!(code(more), Code::Unreachable);
     }
 
     #[tokio::test]

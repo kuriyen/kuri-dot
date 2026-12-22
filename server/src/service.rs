@@ -26,7 +26,7 @@ use kuri_link::{AppError, BoxFuture, Caller, Service, Value, to_value};
 use serde::{Deserialize, Serialize};
 
 use crate::fault::{Code, Fault};
-use crate::household::{Change, Household, Name};
+use crate::household::{Change, Household};
 use crate::store::{Entry, Log, entry};
 
 /// The Kuri Link application kuri-dot serves.
@@ -103,13 +103,10 @@ impl std::fmt::Debug for Residents {
 }
 
 impl Residents {
-    /// Whether the household has a person called `name` now. Waits while a
-    /// change to the household is written.
-    pub fn has(&self, name: &str) -> bool {
-        name.parse::<Name>().is_ok_and(|name| {
-            let kept = self.0.lock().unwrap_or_else(|p| p.into_inner());
-            kept.household.persons.contains_key(&name)
-        })
+    /// What `look` finds in the household as it is now. Waits while a change
+    /// to it is written, and holds the next one up for as long as it looks.
+    pub fn look<T>(&self, look: impl FnOnce(&Household) -> T) -> T {
+        look(&self.0.lock().unwrap_or_else(|p| p.into_inner()).household)
     }
 }
 

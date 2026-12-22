@@ -77,6 +77,8 @@ the log.
 - Anyone leaves a group. Its keeper takes others out: whoever made it, or
   once they have left, whoever has been in it the longest. Someone removed
   from the household is taken out by anyone in the group.
+- A minor is in no conversation with an agent until an owner says that they
+  may reach agents.
 - Replies make a tree, and a tree is one thread, named by its first message.
 - A message is edited, up to 20 times, or recalled by whoever wrote it. The
   log keeps what it said before; no answer shows it.
@@ -93,6 +95,7 @@ what only reads.
 
 | Method | What it does |
 |---|---|
+| `chat.people` | who the asker is, who else is in the household, and the agents they may reach, each with what they are called |
 | `chat.direct` | the direct conversation with someone, begun if there is none |
 | `chat.group`, `chat.add` | makes a group; adds people to one |
 | `chat.remove` | leaves a group, or takes others out of it |
