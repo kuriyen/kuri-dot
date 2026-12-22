@@ -20,8 +20,9 @@ pub enum Code {
     BadName,
     /// No such person, device, service or ticket in the household now.
     NotFound,
-    /// The name was given to a person or an agent once already. A name is never given
-    /// twice, so a new person can never inherit what an old one left.
+    /// The name was given to a person or an agent once already. A name is
+    /// never given twice, so a new person can never inherit what an old one
+    /// left.
     NameUsed,
     /// The device, service, ticket or grant is there already.
     Conflict,
@@ -30,9 +31,12 @@ pub enum Code {
     NoChange,
     /// The change would leave the household with no owner.
     LastOwner,
-    /// An owner is an adult, and so is whoever has agents: a minor cannot be
-    /// made one, nor one made a minor.
+    /// An owner is an adult: a minor cannot be made one, nor one made a
+    /// minor.
     MinorOwner,
+    /// An agent is an adult's: a minor cannot be given one, nor whoever has
+    /// one be made a minor.
+    MinorAgent,
     /// A write named a number that is no longer the newest; the detail
     /// names the newest.
     Moved,
@@ -41,7 +45,7 @@ pub enum Code {
 }
 
 /// Every code, for tests and documentation.
-pub const CODES: [Code; 10] = [
+pub const CODES: [Code; 11] = [
     Code::NotSetup,
     Code::BadName,
     Code::NotFound,
@@ -50,6 +54,7 @@ pub const CODES: [Code; 10] = [
     Code::NoChange,
     Code::LastOwner,
     Code::MinorOwner,
+    Code::MinorAgent,
     Code::Moved,
     Code::Storage,
 ];
@@ -66,6 +71,7 @@ impl Code {
             Code::NoChange => "no_change",
             Code::LastOwner => "last_owner",
             Code::MinorOwner => "minor_owner",
+            Code::MinorAgent => "minor_agent",
             Code::Moved => "moved",
             Code::Storage => "storage",
         }

@@ -152,7 +152,7 @@ async fn two_people_talk_and_it_is_kept() {
         };
         let agent = Change::AddAgent {
             agent: "helper".parse().unwrap(),
-            of: "ana".parse().unwrap(),
+            acts_for: "ana".parse().unwrap(),
         };
         let changes = [person("ana"), person("bo"), agent];
         for (after, change) in changes.into_iter().enumerate() {

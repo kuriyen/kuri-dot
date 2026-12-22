@@ -10,8 +10,8 @@ over [Kuri Link](https://github.com/kuriyen/kuri-link).
 > **Status:** the household is here, in `server/`: kept in an embedded
 > SQLite file behind an interface of its own, and served as the Kuri Link
 > app `dot`. Chat between the home's people is here too, served as the app
-> `chat`, and the home's agents talk there too. Files are not here yet, nor
-> is the Flutter package with its pages in `app/`.
+> `chat`, and the home's agents talk there too. Files are not here yet.
+> kuri-dot has no pages of its own: those are the Kuri app's.
 
 ## The household
 
@@ -22,10 +22,11 @@ the home's gateway puts on each request, and the gateway's copy is filled
 from kuri-dot, never the other way round.
 
 It is a numbered log of changes: a person added or removed, said to be a
-minor or an owner, called something, an agent added or removed, a pairing ticket issued or withdrawn, a device paired or
-removed, a service added, removed, given to a person or taken back. Each
-change is checked against the household as the log says so far, and the
-rules are kuri-dot's, so the household reads the same to whoever folds it:
+minor or an owner, called something; an agent added or removed; a pairing
+ticket issued or withdrawn; a device paired or removed; a service added,
+removed, given to a person or taken back. Each change is checked against the
+household as the log says so far, and the rules are kuri-dot's, so the
+household reads the same to whoever folds it:
 
 - A name once given to someone is never given again.
 - Every change says every claim: a person is added with `minor` and
@@ -39,8 +40,8 @@ rules are kuri-dot's, so the household reads the same to whoever folds it:
   person is one, and the last cannot be removed or stop being one.
 - A device is paired from a ticket written first, for one person and one
   role, and the ticket pairs one device.
-- Removing a person takes their agents, their devices, their tickets and what they were
-  given; their name stays used.
+- Removing a person takes their agents, their devices, their tickets and
+  what they were given; their name stays used.
 
 Only the home's setup service reads and writes it: a request whose claims
 are the service `setup`'s and name no person. Every device, a person's

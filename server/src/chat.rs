@@ -88,7 +88,8 @@ pub struct OneAgent {
     pub dot: Dot,
     pub display: Option<String>,
     /// Whose it is.
-    pub of: Dot,
+    #[serde(rename = "for")]
+    pub acts_for: Dot,
 }
 
 /// [`PEOPLE`] takes nothing, said as an empty map.
@@ -122,7 +123,7 @@ impl ChatService {
                 "chat is for the home's people, from the app or its page, and its agents",
             )
         };
-        let (name, of) = match caller.agent() {
+        let (name, acts_for) = match caller.agent() {
             Some(agent) => (agent.name, Some(agent.acts_for)),
             None => {
                 let device = matches!(caller.role(), Some(Role::App | Role::Page));
@@ -137,12 +138,12 @@ impl ChatService {
             let Ok(name) = name.as_str().parse::<Name>() else {
                 return false;
             };
-            match &of {
+            match &acts_for {
                 None => h.persons.contains_key(&name),
-                Some(of) => h
+                Some(person) => h
                     .agents
                     .get(&name)
-                    .is_some_and(|agent| agent.of.as_str() == of.as_str()),
+                    .is_some_and(|agent| agent.acts_for.as_str() == person.as_str()),
             }
         };
         match household(&self.residents, of_it).await {
@@ -249,7 +250,7 @@ impl Directory for Home {
 /// What a dot is in the household.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    Person { agents: bool },
+    Person { reaches_agents: bool },
     Agent,
 }
 
@@ -258,7 +259,7 @@ enum Kind {
 fn kind(household: &Household, dot: &Dot) -> Option<Kind> {
     let name: Name = dot.as_str().parse().ok()?;
     let person = household.persons.get(&name).map(|member| Kind::Person {
-        agents: member.agents,
+        reaches_agents: member.reaches_agents,
     });
     person.or_else(|| household.agents.get(&name).map(|_| Kind::Agent))
 }
@@ -267,8 +268,17 @@ fn kind(household: &Household, dot: &Dot) -> Option<Kind> {
 fn kept_apart(a: Kind, b: Kind) -> bool {
     matches!(
         (a, b),
-        (Kind::Agent, Kind::Person { agents: false })
-            | (Kind::Person { agents: false }, Kind::Agent)
+        (
+            Kind::Agent,
+            Kind::Person {
+                reaches_agents: false
+            }
+        ) | (
+            Kind::Person {
+                reaches_agents: false
+            },
+            Kind::Agent
+        )
     )
 }
 
@@ -307,7 +317,7 @@ fn people(household: &Household, me: &Dot) -> Result<People, Fault> {
     for (name, member) in &household.persons {
         let person = one(name, &member.display)?;
         let theirs = Kind::Person {
-            agents: member.agents,
+            reaches_agents: member.reaches_agents,
         };
         if person.dot == *me {
             asker = Some(person);
@@ -320,8 +330,11 @@ fn people(household: &Household, me: &Dot) -> Result<People, Fault> {
         if dot == *me {
             asker = Some(OnePerson { dot, display });
         } else if !kept_apart(mine, Kind::Agent) {
-            let of = agent.of.as_str().parse()?;
-            agents.push(OneAgent { dot, display, of });
+            agents.push(OneAgent {
+                dot,
+                display,
+                acts_for: agent.acts_for.as_str().parse()?,
+            });
         }
     }
     Ok(People {
@@ -819,7 +832,7 @@ mod tests {
         let name = |s: &str| s.parse::<Name>().unwrap();
         home.change(Change::AddAgent {
             agent: name("helper"),
-            of: name("ana"),
+            acts_for: name("ana"),
         });
         home.change(Change::SetDisplay {
             name: name("bo"),
@@ -844,7 +857,7 @@ mod tests {
         let helper = OneAgent {
             dot: "helper".parse().unwrap(),
             display: None,
-            of: "ana".parse().unwrap(),
+            acts_for: "ana".parse().unwrap(),
         };
         let mut seen = People {
             me: ana.clone(),
@@ -918,7 +931,7 @@ mod tests {
         for (agent, of) in [("helper", "ana"), ("other", "ana")] {
             home.change(Change::AddAgent {
                 agent: name(agent),
-                of: name(of),
+                acts_for: name(of),
             });
         }
         let helper = || agent("helper", "ana");

@@ -254,7 +254,12 @@ pub enum Change {
         account: Option<Account>,
     },
     /// An agent of a person's is added.
-    AddAgent { agent: Name, of: Name },
+    AddAgent {
+        agent: Name,
+        /// The person, by the word their agent's claims use.
+        #[serde(rename = "for")]
+        acts_for: Name,
+    },
     /// An agent is removed. Its name stays used.
     RemoveAgent { agent: Name },
     /// A minor may reach agents, or may not, as before anyone said so.
@@ -304,14 +309,15 @@ pub struct Member {
     pub account: Option<Account>,
     /// Whether they may reach agents: an adult may, a minor once an owner
     /// has said so.
-    pub agents: bool,
+    pub reaches_agents: bool,
 }
 
 /// An agent in the household.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Agent {
     /// The person whose it is.
-    pub of: Name,
+    #[serde(rename = "for")]
+    pub acts_for: Name,
     pub display: Option<Display>,
 }
 
@@ -372,7 +378,7 @@ impl Household {
                         services: BTreeSet::new(),
                         display: None,
                         account: None,
-                        agents: !minor,
+                        reaches_agents: !minor,
                     },
                 );
             }
@@ -382,7 +388,7 @@ impl Household {
                     self.another_owner(person)?;
                 }
                 self.persons.remove(person);
-                self.agents.retain(|_, a| &a.of != person);
+                self.agents.retain(|_, a| &a.acts_for != person);
                 self.devices.retain(|_, d| &d.person != person);
                 self.tickets.retain(|_, t| &t.person != person);
             }
@@ -397,12 +403,12 @@ impl Household {
                 if *minor && member.owner {
                     return Err(minor_owner(person));
                 }
-                if *minor && self.agents.values().any(|a| &a.of == person) {
+                if *minor && self.agents.values().any(|a| &a.acts_for == person) {
                     return Err(minor_agent(person));
                 }
                 let member = self.member(person);
                 member.minor = *minor;
-                member.agents = !minor;
+                member.reaches_agents = !minor;
             }
             Change::SetOwner { person, owner } => {
                 let member = self.person(person)?;
@@ -443,16 +449,16 @@ impl Household {
                 }
                 self.member(person).account.clone_from(account);
             }
-            Change::AddAgent { agent, of } => {
+            Change::AddAgent { agent, acts_for } => {
                 self.unused(agent)?;
-                if self.person(of)?.minor {
-                    return Err(minor_agent(of));
+                if self.person(acts_for)?.minor {
+                    return Err(minor_agent(acts_for));
                 }
                 self.used.insert(agent.clone());
                 self.agents.insert(
                     agent.clone(),
                     Agent {
-                        of: of.clone(),
+                        acts_for: acts_for.clone(),
                         display: None,
                     },
                 );
@@ -467,13 +473,13 @@ impl Household {
                 if !member.minor {
                     return Err(no_change(person, "an adult, who may reach agents"));
                 }
-                if member.agents == *allowed {
+                if member.reaches_agents == *allowed {
                     return Err(no_change(
                         person,
                         if *allowed { "allowed" } else { "not allowed" },
                     ));
                 }
-                self.member(person).agents = *allowed;
+                self.member(person).reaches_agents = *allowed;
             }
             Change::IssueTicket {
                 ticket,
@@ -615,8 +621,8 @@ fn nobody(name: &Name) -> Fault {
 
 fn minor_agent(person: &Name) -> Fault {
     Fault::new(
-        Code::MinorOwner,
-        format!("{person} cannot be a minor and have agents"),
+        Code::MinorAgent,
+        format!("{person} cannot be a minor and have agents: an agent is an adult's"),
     )
 }
 
@@ -927,10 +933,10 @@ mod tests {
         assert_eq!(refused(&mut h, revoke), Code::NotFound);
     }
 
-    fn agent(agent: &str, of: &str) -> Change {
+    fn agent(agent: &str, acts_for: &str) -> Change {
         Change::AddAgent {
             agent: n(agent),
-            of: n(of),
+            acts_for: n(acts_for),
         }
     }
 
@@ -938,7 +944,7 @@ mod tests {
     fn an_agent_is_one_adults_and_goes_with_them() {
         let mut h = home();
         h.apply(&add("cy", false, true)).unwrap();
-        assert_eq!(refused(&mut h, agent("helper", "bo")), Code::MinorOwner);
+        assert_eq!(refused(&mut h, agent("helper", "bo")), Code::MinorAgent);
         assert_eq!(refused(&mut h, agent("helper", "di")), Code::NotFound);
         assert_eq!(refused(&mut h, agent("bo", "ana")), Code::NameUsed);
         h.apply(&agent("helper", "ana")).unwrap();
@@ -973,7 +979,7 @@ mod tests {
             person: n("ana"),
             minor: true,
         };
-        assert_eq!(refused(&mut h, minor), Code::MinorOwner);
+        assert_eq!(refused(&mut h, minor), Code::MinorAgent);
 
         h.apply(&Change::RemovePerson { person: n("ana") }).unwrap();
         assert_eq!(h.agents.keys().collect::<Vec<_>>(), [&n("other")]);
@@ -995,7 +1001,7 @@ mod tests {
             person: n("bo"),
             minor,
         };
-        let may = |h: &Household, person: &str| h.persons[&n(person)].agents;
+        let may = |h: &Household, person: &str| h.persons[&n(person)].reaches_agents;
         assert!(may(&h, "ana") && !may(&h, "bo"));
         assert_eq!(refused(&mut h, allow("ana", false)), Code::NoChange);
         assert_eq!(refused(&mut h, allow("bo", false)), Code::NoChange);
@@ -1052,6 +1058,18 @@ mod tests {
         for bad in ["", " a", "a ", "a\nb", "a\u{202e}b", &long] {
             assert!(bad.parse::<Display>().is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn whose_an_agent_is_reads_as_in_its_claims() {
+        let json = r#"{"change":"add_agent","agent":"helper","for":"ana"}"#;
+        let change: Change = serde_json::from_str(json).unwrap();
+        assert_eq!(change, agent("helper", "ana"));
+        assert_eq!(serde_json::to_string(&change).unwrap(), json);
+        let mut h = home();
+        h.apply(&change).unwrap();
+        let agents = serde_json::to_value(&h.agents).unwrap();
+        assert_eq!(agents["helper"]["for"], "ana");
     }
 
     #[test]
