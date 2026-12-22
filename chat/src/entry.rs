@@ -45,6 +45,15 @@ pub enum Fact {
     },
     /// These dots are in the group from here on.
     Added { members: Vec<Dot> },
+    /// These dots are no longer in the group from here on: its writer, who
+    /// leaves, or others.
+    Removed {
+        members: Vec<Dot>,
+        /// Whether the host said, as it was written, that none of them is
+        /// there any more. Then anyone in the group may take them out.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gone: bool,
+    },
     /// A message, in answer to `reply_to` if that is given.
     Said {
         blocks: Vec<Block>,

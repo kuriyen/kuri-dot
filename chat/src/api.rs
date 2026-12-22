@@ -43,6 +43,24 @@ pub struct Add {
     pub members: Vec<Dot>,
 }
 
+/// Takes `members` out of a group: the asker, who leaves, or others, if the
+/// asker is its keeper. Anyone in it may take out those the host no longer
+/// has. Those not in it stay out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Remove {
+    pub conversation: ConversationId,
+    pub id: MessageId,
+    pub members: Vec<Dot>,
+}
+
+/// What a group is once someone is out of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Removed {
+    /// None if the asker left.
+    pub conversation: Option<ConversationView>,
+}
+
 /// One conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -147,6 +165,8 @@ pub struct ConversationView {
     pub description: String,
     pub members: Vec<Dot>,
     pub made_by: Dot,
+    /// Who may take others out of a group; none for a direct conversation.
+    pub keeper: Option<Dot>,
     /// In Unix milliseconds, as every time here.
     pub made_at: u64,
     pub last: Option<MessageView>,
@@ -230,6 +250,11 @@ pub enum Event {
     Conversation {
         conversation: Box<ConversationView>,
         /// Give it to [`Follow`] to go on after this one.
+        cursor: Cursor,
+    },
+    /// The asker is no longer in it, and may ask nothing more about it.
+    Left {
+        conversation: ConversationId,
         cursor: Cursor,
     },
     /// Nothing, but whoever listens knows that it still would be told.

@@ -119,6 +119,13 @@ fn added(members: &[&str]) -> Fact {
     }
 }
 
+fn removed(members: &[&str]) -> Fact {
+    Fact::Removed {
+        members: members.iter().map(|m| dot(m)).collect(),
+        gone: false,
+    }
+}
+
 #[test]
 fn only_those_in_it_write_or_read() {
     let mut log = Log::group("ana", &["bo"]);
@@ -159,6 +166,7 @@ fn a_direct_conversation_stays_between_two() {
     log.say("m1", "ana");
     log.say("m2", "bo");
     assert_eq!(log.refused("a", "ana", added(&["cy"])), Code::Direct);
+    assert_eq!(log.refused("r", "ana", removed(&["ana"])), Code::Direct);
     assert_eq!(log.folded.members().len(), 2);
     assert!(log.folded.group().is_none());
 
@@ -197,6 +205,49 @@ fn someone_added_sees_it_from_there_on() {
     // Added again: they see no less, and no more.
     log.append("a2", "ana", added(&["cy"])).unwrap();
     assert_eq!(log.all("cy"), ["after"]);
+}
+
+#[test]
+fn anyone_leaves_and_the_keeper_takes_others_out() {
+    let mut log = Log::group("cy", &["ana", "bo", "di"]);
+    assert_eq!(log.folded.keeper(), Some(&dot("cy")));
+    assert_eq!(log.refused("r1", "ana", removed(&["bo"])), Code::NotKeeper);
+    assert_eq!(
+        log.refused("r2", "ana", removed(&["ana", "cy"])),
+        Code::NotKeeper
+    );
+    log.say("m1", "di");
+    log.append("r3", "cy", removed(&["di"])).unwrap();
+    assert_eq!(
+        log.refused("x", "di", said(text("x"), None)),
+        Code::NotFound
+    );
+    assert!(!log.folded.sees(&dot("di"), log.folded.newest()));
+    assert_eq!(log.all("ana"), ["m1"], "what they said stays");
+
+    // The maker leaves: the first by id of those there from the start.
+    log.append("r4", "cy", removed(&["cy"])).unwrap();
+    assert_eq!(log.folded.keeper(), Some(&dot("ana")));
+    log.append("a", "bo", added(&["cy", "di"])).unwrap();
+    assert_eq!(log.all("di"), [""; 0], "back, they see it from there on");
+    log.append("r5", "ana", removed(&["ana"])).unwrap();
+    assert_eq!(log.folded.keeper(), Some(&dot("bo")), "there the longest");
+    log.append("r6", "bo", removed(&["bo", "nobody"])).unwrap();
+    assert_eq!(log.folded.keeper(), Some(&dot("cy")), "its maker, again");
+    log.append("r7", "cy", removed(&["cy", "di"])).unwrap();
+    assert_eq!(log.folded.keeper(), None);
+}
+
+#[test]
+fn anyone_takes_out_those_who_are_gone() {
+    let mut log = Log::group("ana", &["bo", "cy"]);
+    let gone = Fact::Removed {
+        members: vec![dot("ana")],
+        gone: true,
+    };
+    assert_eq!(log.refused("r", "di", gone.clone()), Code::NotFound);
+    log.append("r1", "cy", gone).unwrap();
+    assert_eq!(log.folded.keeper(), Some(&dot("bo")));
 }
 
 #[test]
@@ -407,6 +458,10 @@ fn an_entry_reads_back_as_it_was_written() {
         (
             recalled("m0"),
             r#"{"id":"m","by":"ana","at":1,"fact":{"fact":"recalled","message":"m0"}}"#,
+        ),
+        (
+            removed(&["bo"]),
+            r#"{"id":"m","by":"ana","at":1,"fact":{"fact":"removed","members":["bo"]}}"#,
         ),
     ] {
         let entry = entry("m", "ana", 1, fact);

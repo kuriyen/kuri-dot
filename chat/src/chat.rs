@@ -10,14 +10,14 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::api::{
-    Add, Changed, Changes, ConversationView, Conversations, Cursor, Direct, Edit, Get, Group, Kind,
-    List, MessagePage, MessageView, Messages, Read, Recall, Say,
+    Add, Changed, Changes, ConversationView, Conversations, Cursor, Direct, Edit, Event, Get,
+    Group, Kind, List, MessagePage, MessageView, Messages, Read, Recall, Remove, Removed, Say,
 };
 use crate::conversation::{Conversation, Message, Page, Written};
 use crate::entry::{Entry, Fact};
 use crate::fault::{Code, Fault};
 use crate::id::{ConversationId, Dot, MessageId};
-use crate::store::{Change, Row, Store, StoreError};
+use crate::store::{Answer, Change, Row, Store, StoreError};
 
 /// The most messages, or conversations, in one answer, and how many if the
 /// asker does not say.
@@ -47,6 +47,10 @@ pub trait Directory: Send + Sync {
     /// direct conversation, so that taking a dot's leave away ends that one.
     /// No dot is in both lists, nor twice in one; `new` may be empty.
     fn apart<'a>(&'a self, there: &'a [Dot], new: &'a [Dot]) -> Apart<'a>;
+
+    /// Whether every one of `dots` is no more: not kept from anyone, but not
+    /// the host's any longer. Whoever is left in a group may take them out.
+    fn gone<'a>(&'a self, dots: &'a [Dot]) -> Answer<'a, bool>;
 }
 
 /// What a [`Directory`] answers with.
@@ -79,6 +83,9 @@ struct Folded {
     changed: HashMap<ConversationId, u64>,
     /// Which conversations a dot is in.
     of: HashMap<Dot, BTreeSet<ConversationId>>,
+    /// Which a dot was in and is no longer, each with the change it was
+    /// folded at: see [`ReadTo::change`].
+    left: HashMap<Dot, BTreeMap<ConversationId, u64>>,
     marks: HashMap<Dot, Marks>,
 }
 
@@ -98,12 +105,12 @@ struct ReadTo {
     change: u64,
 }
 
-/// Conversations that changed, for whoever follows them.
+/// What changed, for whoever follows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Updates {
-    /// Each as it is now, the one that changed first coming first, with the
-    /// cursor to go on after it.
-    pub conversations: Vec<(ConversationView, Cursor)>,
+    /// An [`Event::Conversation`] for each that changed, as it is now, and
+    /// an [`Event::Left`], the first to change coming first.
+    pub events: Vec<Event>,
     /// Where to go on after all of these.
     pub after: Cursor,
     /// Whether there are more after these already.
@@ -189,6 +196,57 @@ impl Chat {
         let mut folded = self.folded.lock().await;
         self.write(&mut folded, &ask.conversation, &entry).await?;
         self.view(&folded, me, &ask.conversation).await
+    }
+
+    /// Takes dots out of a group, `me` perhaps.
+    pub async fn remove(&self, me: &Dot, ask: Remove) -> Result<Removed, Fault> {
+        let members = each_once(ask.members);
+        let id = &ask.conversation;
+        let mut folded = self.folded.lock().await;
+        self.follow(&mut folded).await?;
+        let conversation = folded.conversation(id)?;
+        // Sent again, perhaps by one who left by it and sees nothing here
+        // any more. What the host said of the others then is not compared:
+        // it may say something else by now.
+        let again = match conversation.written(&ask.id) {
+            Some(Written {
+                number,
+                refused: None,
+            }) => {
+                let entry = self.at(id, *number).await?;
+                entry.by == *me
+                    && matches!(&entry.fact, Fact::Removed { members: m, .. } if *m == members)
+            }
+            _ => false,
+        };
+        if !again {
+            if !conversation.sees(me, conversation.newest()) {
+                return Err(unknown());
+            }
+            let out: Vec<Dot> = conversation
+                .members()
+                .filter(|dot| members.contains(dot))
+                .cloned()
+                .collect();
+            // Those not in it are out of it already: nothing to write.
+            if !out.is_empty() {
+                let others: Vec<Dot> = out.into_iter().filter(|dot| dot != me).collect();
+                let gone = !others.is_empty()
+                    && conversation.keeper() != Some(me)
+                    && self.directory.gone(&others).await.map_err(storage)?;
+                let entry = self.entry(ask.id, me, Fact::Removed { members, gone });
+                conversation.check(&entry)?;
+                self.append(&mut folded, id, &entry).await?;
+                self.settled(&folded, id, &entry).await?;
+            }
+        }
+        let conversation = folded.conversation(id)?;
+        let conversation = if conversation.sees(me, conversation.newest()) {
+            Some(self.view(&folded, me, id).await?)
+        } else {
+            None
+        };
+        Ok(Removed { conversation })
     }
 
     /// Says something.
@@ -381,7 +439,10 @@ impl Chat {
                 let touched = match entry.fact {
                     Fact::Said { .. } => Some(entry.id),
                     Fact::Edited { message, .. } | Fact::Recalled { message } => Some(message),
-                    Fact::Direct { .. } | Fact::Group { .. } | Fact::Added { .. } => None,
+                    Fact::Direct { .. }
+                    | Fact::Group { .. }
+                    | Fact::Added { .. }
+                    | Fact::Removed { .. } => None,
                 };
                 // Not one from before the asker joined.
                 let message = touched
@@ -412,10 +473,10 @@ impl Chat {
         let mut folded = self.folded.lock().await;
         self.follow(&mut folded).await?;
         let now = Seen(folded.change, None);
-        let mut conversations = Vec::new();
+        let mut events = Vec::new();
         let Some(after) = after else {
             return Ok(Updates {
-                conversations,
+                events,
                 after: now.cursor(),
                 more: false,
             });
@@ -423,31 +484,42 @@ impl Chat {
         if after.0 > folded.change {
             return Err(expired());
         }
-        let mut changed: Vec<(u64, &ConversationId)> = folded
-            .of
-            .get(me)
-            .into_iter()
-            .flatten()
-            .map(|id| (folded.changed(me, id), id))
-            .filter(|(change, id)| !after.has(*change, id))
+        let of = folded.of.get(me).into_iter().flatten();
+        let left = folded.left.get(me).into_iter().flatten();
+        let mut changed: Vec<(u64, &ConversationId, bool)> = of
+            .map(|id| (folded.changed(me, id), id, true))
+            .chain(left.map(|(id, change)| (*change, id, false)))
+            .filter(|(change, id, _)| !after.has(*change, id))
             .collect();
         changed.sort_unstable();
         let mut room = MAX_ANSWER;
-        for (change, id) in changed {
-            let view = self.view(&folded, me, id).await?;
-            if conversations.len() == MAX_PAGE || !fits(&mut room, &view, conversations.is_empty())
-            {
-                let (_, last): &(_, Cursor) = conversations.last().expect("the first fits");
+        let mut told = after;
+        for (change, id, there) in changed {
+            let next = Seen(change, Some(id.clone()));
+            let cursor = next.cursor();
+            let event = if there {
+                Event::Conversation {
+                    conversation: Box::new(self.view(&folded, me, id).await?),
+                    cursor,
+                }
+            } else {
+                Event::Left {
+                    conversation: id.clone(),
+                    cursor,
+                }
+            };
+            if events.len() == MAX_PAGE || !fits(&mut room, &event, events.is_empty()) {
                 return Ok(Updates {
-                    after: last.clone(),
-                    conversations,
+                    events,
+                    after: told.cursor(),
                     more: true,
                 });
             }
-            conversations.push((view, Seen(change, Some(id.clone())).cursor()));
+            events.push(event);
+            told = next;
         }
         Ok(Updates {
-            conversations,
+            events,
             after: now.cursor(),
             more: false,
         })
@@ -573,7 +645,7 @@ impl Chat {
                 if let Some(id) = change.log.strip_prefix(TALK) {
                     let id: ConversationId = id.parse().map_err(|f| broken(&change.log, 0, f))?;
                     folded.changed.insert(id.clone(), change.change);
-                    self.follow_talk(folded, &change.log, id).await?;
+                    self.follow_talk(folded, &change, id).await?;
                 } else if let Some(dot) = change.log.strip_prefix(DOT) {
                     let dot = dot.parse().map_err(|f| broken(&change.log, 0, f))?;
                     self.follow_marks(folded, &change, dot).await?;
@@ -586,7 +658,7 @@ impl Chat {
     async fn follow_talk(
         &self,
         folded: &mut Folded,
-        log: &str,
+        Change { change, log }: &Change,
         id: ConversationId,
     ) -> Result<(), Fault> {
         loop {
@@ -600,24 +672,35 @@ impl Chat {
             }
             for row in rows {
                 let entry = entry_of(log, &row)?;
-                let joined: Vec<Dot> = match folded.conversations.get_mut(&id) {
+                let (joined, left) = match folded.conversations.get_mut(&id) {
                     None => {
                         let begun = Conversation::begin(row.number, &entry)
                             .map_err(|f| broken(log, row.number, f))?;
                         let members = begun.members().cloned().collect();
                         folded.conversations.insert(id.clone(), begun);
-                        members
+                        (members, Vec::new())
                     }
                     // Left out if it is refused, and noted as that.
                     Some(conversation) => {
                         match (conversation.apply(row.number, &entry), entry.fact) {
-                            (Ok(()), Fact::Added { members }) => members,
-                            _ => Vec::new(),
+                            (Ok(()), Fact::Added { members }) => (members, Vec::new()),
+                            (Ok(()), Fact::Removed { members, .. }) => (Vec::new(), members),
+                            _ => (Vec::new(), Vec::new()),
                         }
                     }
                 };
                 for dot in joined {
+                    if let Some(left) = folded.left.get_mut(&dot) {
+                        left.remove(&id);
+                    }
                     folded.of.entry(dot).or_default().insert(id.clone());
+                }
+                for dot in left {
+                    // Not one who was not in it to begin with.
+                    if folded.of.get_mut(&dot).is_some_and(|of| of.remove(&id)) {
+                        let left = folded.left.entry(dot).or_default();
+                        left.insert(id.clone(), *change);
+                    }
                 }
             }
         }
@@ -722,6 +805,7 @@ impl Chat {
             description,
             members: conversation.members().cloned().collect(),
             made_by: conversation.made_by().clone(),
+            keeper: conversation.keeper().cloned(),
             made_at: conversation.made_at(),
             last,
             unread: conversation.unread(me, folded.read(me, id))? as u64,

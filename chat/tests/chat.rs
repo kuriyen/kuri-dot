@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kuri_dot_chat::api::{
-    Add, Changed, Changes, ConversationView, Cursor, Direct, Edit, Get, Group, Kind, List,
-    MessageView, Messages, Read, Recall, Say,
+    Add, Changed, Changes, ConversationView, Cursor, Direct, Edit, Event, Get, Group, Kind, List,
+    MessageView, Messages, Read, Recall, Remove, Say,
 };
 use kuri_dot_chat::chat::{Apart, MAX_ANSWER, MAX_PAGE};
 use kuri_dot_chat::store::{self, Answer, Change, Memory, Row, Store, StoreError};
@@ -23,9 +23,10 @@ fn text(s: &str) -> Vec<Block> {
     vec![Block::Text { text: s.into() }]
 }
 
-/// Everyone may talk to everyone, but for the pairs in it.
+/// Everyone may talk to everyone, but for the pairs in it, and is there, but
+/// for those gone.
 #[derive(Default)]
-struct Apartness(Mutex<Vec<(Dot, Dot)>>);
+struct Apartness(Mutex<Vec<(Dot, Dot)>>, Mutex<Vec<Dot>>);
 
 impl Apartness {
     fn part(&self, a: &str, b: &str) {
@@ -47,6 +48,13 @@ impl Directory for Apartness {
                     all.contains(&a) && all.contains(&b) && (new.contains(a) || new.contains(b))
                 })
                 .cloned())
+        })
+    }
+
+    fn gone<'a>(&'a self, dots: &'a [Dot]) -> Answer<'a, bool> {
+        Box::pin(async move {
+            let gone = self.1.lock().unwrap();
+            Ok(dots.iter().all(|dot| gone.contains(dot)))
         })
     }
 }
@@ -635,17 +643,24 @@ async fn a_write_whose_answer_was_lost_is_written_once() {
     assert_eq!(names(&page.messages), ["m"]);
 }
 
+fn views(events: Vec<Event>) -> Vec<ConversationView> {
+    let view = |event| match event {
+        Event::Conversation { conversation, .. } => *conversation,
+        other => panic!("not of a conversation: {other:?}"),
+    };
+    events.into_iter().map(view).collect()
+}
+
 /// What `by` is told of after `after`: the conversations, and where to go on.
 async fn updates(chat: &Chat, by: &str, after: &Cursor) -> (Vec<ConversationView>, Cursor) {
     let updates = chat.updates(&dot(by), Some(after)).await.unwrap();
     assert!(!updates.more);
-    let views = updates.conversations.into_iter().map(|(view, _)| view);
-    (views.collect(), updates.after)
+    (views(updates.events), updates.after)
 }
 
 async fn now(chat: &Chat, by: &str) -> Cursor {
     let updates = chat.updates(&dot(by), None).await.unwrap();
-    assert_eq!(updates.conversations, []);
+    assert_eq!(updates.events, []);
     updates.after
 }
 
@@ -761,9 +776,15 @@ async fn stopping_between_two_of_one_change_misses_none() {
     all.sort();
     let restarted = home.another();
     let first = restarted.updates(&bo, Some(&start)).await.unwrap();
-    let told: Vec<_> = first.conversations.iter().map(|(v, _)| &v.id).collect();
-    assert_eq!(told, Vec::from_iter(&all));
-    for (n, (_, cursor)) in first.conversations.iter().enumerate() {
+    let told: Vec<_> = views(first.events.clone())
+        .into_iter()
+        .map(|v| v.id)
+        .collect();
+    assert_eq!(told, all);
+    for (n, event) in first.events.iter().enumerate() {
+        let Event::Conversation { cursor, .. } = event else {
+            panic!("not of a conversation: {event:?}");
+        };
         let (rest, _) = updates(&restarted, "bo", cursor).await;
         let rest: Vec<_> = rest.into_iter().map(|v| v.id).collect();
         assert_eq!(rest, all[n + 1..]);
@@ -779,12 +800,10 @@ async fn updates_come_in_pages_with_none_skipped() {
         home.chat.group(&dot("ana"), ask).await.unwrap();
     }
     let first = home.chat.updates(&dot("ana"), Some(&start)).await.unwrap();
-    assert_eq!((first.conversations.len(), first.more), (MAX_PAGE, true));
+    assert_eq!((first.events.len(), first.more), (MAX_PAGE, true));
     let (rest, _) = updates(&home.chat, "ana", &first.after).await;
-    let got: Vec<String> = first
-        .conversations
+    let got: Vec<String> = views(first.events)
         .into_iter()
-        .map(|(view, _)| view)
         .chain(rest)
         .map(|view| view.name)
         .collect();
@@ -896,4 +915,94 @@ async fn a_cursor_from_a_later_state_than_the_logs_is_refused() {
         let updates = copy.chat.updates(&ana, Some(&Cursor(bad.into()))).await;
         assert_eq!(code(updates), Code::BadRequest, "{bad:?}");
     }
+}
+
+fn remove(of: &ConversationId, name: &str, members: &[&str]) -> Remove {
+    Remove {
+        conversation: of.clone(),
+        id: id(name),
+        members: members.iter().map(|m| dot(m)).collect(),
+    }
+}
+
+#[tokio::test]
+async fn whoever_leaves_is_told_so_and_no_more() {
+    let home = Home::new();
+    let bo = dot("bo");
+    let g = home.group("ana", &["bo", "cy"]).await;
+    let start = now(&home.chat, "bo").await;
+    // Sent twice, as by a client that lost the first answer.
+    for _ in 0..2 {
+        let left = home.chat.remove(&bo, remove(&g, "r", &["bo"])).await;
+        assert_eq!(left.unwrap().conversation, None);
+    }
+    assert_eq!(home.get("ana", &g).await.members, [dot("ana"), dot("cy")]);
+    // Under that id, but not what was asked then; and by someone else.
+    for (by, members) in [("bo", ["cy"]), ("di", ["bo"])] {
+        let other = home.chat.remove(&dot(by), remove(&g, "r", &members)).await;
+        assert_eq!(code(other), Code::NotFound);
+    }
+    home.say(&g, "ana", "m").await;
+
+    for chat in [&home.chat, &home.another()] {
+        let told = chat.updates(&bo, Some(&start)).await.unwrap().events;
+        let [
+            Event::Left {
+                conversation,
+                cursor,
+            },
+        ] = &told[..]
+        else {
+            panic!("not that they left: {told:?}");
+        };
+        assert_eq!(*conversation, g);
+        let after = chat.updates(&bo, Some(cursor)).await.unwrap();
+        assert_eq!(after.events, []);
+        let mine = chat.list(&bo, List::default()).await.unwrap();
+        assert_eq!(mine.conversations, []);
+        let conversation = g.clone();
+        let get = chat.get(&bo, Get { conversation }).await;
+        assert_eq!(code(get), Code::NotFound);
+    }
+
+    // Back again: told of the group, and no longer that they left it.
+    let add = Add {
+        conversation: g.clone(),
+        id: id("a"),
+        members: vec![dot("bo")],
+    };
+    home.chat.add(&dot("ana"), add).await.unwrap();
+    let (told, _) = updates(&home.chat, "bo", &start).await;
+    assert_eq!((told.len(), &told[0].last), (1, &None));
+}
+
+#[tokio::test]
+async fn others_are_taken_out_by_the_keeper_or_once_they_are_gone() {
+    let home = Home::new();
+    let (ana, bo) = (dot("ana"), dot("bo"));
+    let g = home.group("ana", &["bo", "cy", "di"]).await;
+    assert_eq!(home.get("bo", &g).await.keeper, Some(ana.clone()));
+    let refused = home.chat.remove(&bo, remove(&g, "r1", &["cy"])).await;
+    assert_eq!(code(refused), Code::NotKeeper);
+    // Nobody there: nothing is written.
+    let place = home.get("ana", &g).await.place;
+    let none = home.chat.remove(&bo, remove(&g, "r2", &["ed"])).await;
+    assert_eq!(none.unwrap().conversation.unwrap().place, place);
+
+    home.chat
+        .remove(&ana, remove(&g, "r3", &["cy"]))
+        .await
+        .unwrap();
+    home.directory.1.lock().unwrap().push(ana.clone());
+    let both = home
+        .chat
+        .remove(&bo, remove(&g, "r4", &["ana", "di"]))
+        .await;
+    assert_eq!(code(both), Code::NotKeeper, "di is not gone");
+    let out = home.chat.remove(&bo, remove(&g, "r5", &["ana"])).await;
+    let now = out.unwrap().conversation.unwrap();
+    assert_eq!(
+        (now.members, now.keeper),
+        (vec![bo.clone(), dot("di")], Some(bo))
+    );
 }

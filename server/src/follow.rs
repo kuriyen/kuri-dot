@@ -192,12 +192,8 @@ where
     let result: Result<(), Ended> = async {
         out.event(&ready).await?;
         loop {
-            for (conversation, cursor) in updates.conversations {
-                let event = Event::Conversation {
-                    conversation: Box::new(conversation),
-                    cursor,
-                };
-                out.event(&event).await?;
+            for event in &updates.events {
+                out.event(event).await?;
             }
             tokio::select! {
                 biased;

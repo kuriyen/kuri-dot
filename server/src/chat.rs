@@ -21,6 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use kuri_dot_chat::api::{Event, Follow};
 use kuri_dot_chat::chat::Apart;
+use kuri_dot_chat::store::Answer;
 use kuri_dot_chat::{Chat, Code, Directory, Dot, Fault, Store, StoreError};
 use kuri_link::{AppError, BoxFuture, Caller, OpenHandler, Role, Service, Value, to_value};
 use serde::de::DeserializeOwned;
@@ -34,6 +35,7 @@ pub const APP: &str = "chat";
 pub const DIRECT: &str = "chat.direct";
 pub const GROUP: &str = "chat.group";
 pub const ADD: &str = "chat.add";
+pub const REMOVE: &str = "chat.remove";
 pub const GET: &str = "chat.get";
 pub const LIST: &str = "chat.list";
 pub const MESSAGES: &str = "chat.messages";
@@ -47,8 +49,8 @@ pub const FOLLOW: &str = "chat.follow";
 
 /// Every method, each a member's: for whoever pairs a device to widen or
 /// narrow what it may call.
-pub const METHODS: [&str; 12] = [
-    DIRECT, GROUP, ADD, GET, LIST, MESSAGES, SAY, EDIT, RECALL, READ, CHANGES, FOLLOW,
+pub const METHODS: [&str; 13] = [
+    DIRECT, GROUP, ADD, REMOVE, GET, LIST, MESSAGES, SAY, EDIT, RECALL, READ, CHANGES, FOLLOW,
 ];
 
 /// Chat, served to the home.
@@ -105,6 +107,7 @@ impl Service for ChatService {
                 DIRECT => answer(chat.direct(me, decode(args)?).await),
                 GROUP => answer(chat.group(me, decode(args)?).await),
                 ADD => answer(chat.add(me, decode(args)?).await),
+                REMOVE => answer(chat.remove(me, decode(args)?).await),
                 GET => answer(chat.get(me, decode(args)?).await),
                 LIST => answer(chat.list(me, decode(args)?).await),
                 MESSAGES => answer(chat.messages(me, decode(args)?).await),
@@ -165,15 +168,27 @@ impl Directory for Home {
             }))
         })
     }
+
+    fn gone<'a>(&'a self, dots: &'a [Dot]) -> Answer<'a, bool> {
+        let (residents, dots) = (self.0.clone(), dots.to_vec());
+        household(move || !dots.iter().any(|dot| residents.has(dot.as_str())))
+    }
 }
 
-/// The first of `dots` who does not live here now. Off the async threads:
-/// the household is locked while a change to it is written to disk.
+/// The first of `dots` who does not live here now.
 async fn missing(residents: &Residents, dots: Vec<Dot>) -> Result<Option<Dot>, StoreError> {
     let residents = residents.clone();
-    tokio::task::spawn_blocking(move || dots.into_iter().find(|dot| !residents.has(dot.as_str())))
-        .await
-        .map_err(|e| StoreError(format!("the household: the call stopped: {e}")))
+    household(move || dots.into_iter().find(|dot| !residents.has(dot.as_str()))).await
+}
+
+/// Asks the household off the async threads: it is locked while a change to
+/// it is written to disk.
+fn household<'a, T: Send + 'static>(ask: impl FnOnce() -> T + Send + 'static) -> Answer<'a, T> {
+    Box::pin(async move {
+        tokio::task::spawn_blocking(ask)
+            .await
+            .map_err(|e| StoreError(format!("the household: the call stopped: {e}")))
+    })
 }
 
 /// Whether the claims say, once and plainly, that this is a person of the
@@ -397,6 +412,20 @@ mod tests {
             members: vec!["di".parse().unwrap()],
         };
         home.ask(device("ana", "app"), ADD, &add).await.unwrap();
+
+        // di did not make the group, and may still take bo out, not ana.
+        let remove = |id: &str, member: &str| api::Remove {
+            conversation: add.conversation.clone(),
+            id: id.parse().unwrap(),
+            members: vec![member.parse().unwrap()],
+        };
+        let ana = home
+            .ask(device("di", "app"), REMOVE, &remove("r1", "ana"))
+            .await;
+        assert_eq!(code(ana), Code::NotKeeper);
+        home.ask(device("di", "app"), REMOVE, &remove("r2", "bo"))
+            .await
+            .unwrap();
     }
 
     /// One end of a followed stream.

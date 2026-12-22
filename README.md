@@ -69,6 +69,9 @@ the log.
   up to 500.
 - Someone added to a group sees it from there on. To anyone not in it, a
   conversation is not found.
+- Anyone leaves a group. Its keeper takes others out: whoever made it, or
+  once they have left, whoever has been in it the longest. Someone removed
+  from the household is taken out by anyone in the group.
 - Replies make a tree, and a tree is one thread, named by its first message.
 - A message is edited, up to 20 times, or recalled by whoever wrote it. The
   log keeps what it said before; no answer shows it.
@@ -85,6 +88,7 @@ what only reads.
 |---|---|
 | `chat.direct` | the direct conversation with someone, begun if there is none |
 | `chat.group`, `chat.add` | makes a group; adds people to one |
+| `chat.remove` | leaves a group, or takes others out of it |
 | `chat.list`, `chat.get` | the asker's conversations, last active first; one of them |
 | `chat.messages` | a page of a conversation, or of one thread |
 | `chat.say`, `chat.edit`, `chat.recall` | says something, changes it, takes it back |
@@ -96,8 +100,8 @@ what only reads.
 
 `chat.follow` is a Kuri Link stream of events, each a frame of 4 bytes of
 length, big-endian, and then CBOR (`Event` in `chat/src/api.rs`): `ready`,
-then a `conversation` whenever one of the asker's changes, as it is now, and
-a `heartbeat` every 20 seconds.
+then a `conversation` whenever one of the asker's changes, as it is now,
+`left` when they are out of one, and a `heartbeat` every 20 seconds.
 
 To keep up with everything:
 1. Open `chat.follow`, and after `ready` read `chat.list`, and `chat.get`

@@ -17,6 +17,8 @@ pub enum Code {
     NotFound,
     /// The message is someone else's.
     NotYours,
+    /// Only the group's keeper takes others out of it.
+    NotKeeper,
     /// The message was recalled.
     Recalled,
     /// The message was edited as often as one may be.
@@ -45,12 +47,13 @@ pub enum Code {
 }
 
 /// Every code, for tests and documentation.
-pub const CODES: [Code; 15] = [
+pub const CODES: [Code; 16] = [
     Code::NotMember,
     Code::BadId,
     Code::BadContent,
     Code::NotFound,
     Code::NotYours,
+    Code::NotKeeper,
     Code::Recalled,
     Code::TooManyEdits,
     Code::TooManyMembers,
@@ -72,6 +75,7 @@ impl Code {
             Code::BadContent => "bad_content",
             Code::NotFound => "not_found",
             Code::NotYours => "not_yours",
+            Code::NotKeeper => "not_keeper",
             Code::Recalled => "recalled",
             Code::TooManyEdits => "too_many_edits",
             Code::TooManyMembers => "too_many_members",

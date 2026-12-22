@@ -6,6 +6,10 @@
 //!   one with itself.
 //! - Someone added to a group sees it from the entry that added them on,
 //!   and nothing from before.
+//! - Anyone leaves a group. Its keeper takes others out: whoever made it,
+//!   and once they have left, whoever has been in it the longest. Someone
+//!   who is out is as someone who was never in, and if they are added again
+//!   they see it from that entry on. What they said stays.
 //! - A tree of replies is one thread, named by the message at its root,
 //!   whichever message of the tree is answered.
 //! - A message is edited or recalled by whoever wrote it. Once recalled it
@@ -172,6 +176,24 @@ impl Conversation {
                     .collect();
                 check_count(self.members.len() + new.len())
             }
+            Fact::Removed { members, gone } => {
+                if self.group.is_none() {
+                    return Err(Fault::new(
+                        Code::Direct,
+                        "a direct conversation is between its two; neither leaves it",
+                    ));
+                }
+                let others = members
+                    .iter()
+                    .any(|dot| *dot != entry.by && self.members.contains_key(dot));
+                if others && !gone && self.keeper() != Some(&entry.by) {
+                    return Err(Fault::new(
+                        Code::NotKeeper,
+                        "only the group's keeper takes others out of it",
+                    ));
+                }
+                Ok(())
+            }
             Fact::Said { blocks, reply_to } => {
                 if self.messages.contains_key(&entry.id) {
                     return Err(Fault::new(
@@ -220,6 +242,11 @@ impl Conversation {
             Fact::Added { members } => {
                 for dot in members {
                     self.members.entry(dot.clone()).or_insert(number);
+                }
+            }
+            Fact::Removed { members, .. } => {
+                for dot in members {
+                    self.members.remove(dot);
                 }
             }
             Fact::Said { blocks, reply_to } => {
@@ -283,6 +310,17 @@ impl Conversation {
     /// Who is in it.
     pub fn members(&self) -> impl ExactSizeIterator<Item = &Dot> {
         self.members.keys()
+    }
+
+    /// Who takes others out of the group: of those in it the longest, its
+    /// maker, or else the first by id. `None` for a direct conversation, and
+    /// for a group everyone has left.
+    pub fn keeper(&self) -> Option<&Dot> {
+        self.group.as_ref()?;
+        self.members
+            .iter()
+            .min_by_key(|(dot, since)| (**since, **dot != self.made_by))
+            .map(|(dot, _)| dot)
     }
 
     /// The newest number folded, an entry left out included.
