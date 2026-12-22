@@ -11,7 +11,8 @@ use tokio::sync::Mutex;
 
 use crate::api::{
     Add, Changed, Changes, ConversationView, Conversations, Cursor, Direct, Edit, Event, Get,
-    Group, Kind, List, MessagePage, MessageView, Messages, Read, Recall, Remove, Removed, Say,
+    Group, Kind, List, MessagePage, MessageView, Messages, React, ReactionView, Read, Recall,
+    Remove, Removed, Say,
 };
 use crate::conversation::{Conversation, Message, Page, Written};
 use crate::entry::{Entry, Fact};
@@ -28,6 +29,9 @@ const PAGE: usize = 50;
 /// would go over it waits for the next page; one alone always fits, being
 /// smaller than this by the rules. A transport's frame must hold it.
 pub const MAX_ANSWER: usize = 512 * 1024;
+
+/// The most dots a reaction names in an answer. Its count is of them all.
+pub const MAX_NAMED: usize = 10;
 
 /// How much is read from the store at a time.
 const ROWS: usize = 500;
@@ -290,6 +294,21 @@ impl Chat {
         self.tell(me, &ask.conversation, &message, &entry).await
     }
 
+    /// Reacts to a message, or no longer does.
+    pub async fn react(&self, me: &Dot, ask: React) -> Result<MessageView, Fault> {
+        let message = ask.message.clone();
+        let entry = self.entry(
+            ask.id,
+            me,
+            Fact::Reacted {
+                message: ask.message,
+                emoji: ask.emoji,
+                on: ask.on,
+            },
+        );
+        self.tell(me, &ask.conversation, &message, &entry).await
+    }
+
     /// Notes how far `me` has read, for all their devices.
     pub async fn read(&self, me: &Dot, ask: Read) -> Result<ConversationView, Fault> {
         let mut folded = self.folded.lock().await;
@@ -383,7 +402,7 @@ impl Chat {
         let mut messages = Vec::with_capacity(nearest.len());
         let mut room = MAX_ANSWER;
         for message in &nearest {
-            let view = self.message(&ask.conversation, message).await?;
+            let view = self.message(me, &ask.conversation, message).await?;
             if !fits(&mut room, &view, messages.is_empty()) {
                 break;
             }
@@ -438,7 +457,9 @@ impl Chat {
                     .is_some_and(|w| w.number == row.number && w.refused.is_none());
                 let touched = match entry.fact {
                     Fact::Said { .. } => Some(entry.id),
-                    Fact::Edited { message, .. } | Fact::Recalled { message } => Some(message),
+                    Fact::Edited { message, .. }
+                    | Fact::Recalled { message }
+                    | Fact::Reacted { message, .. } => Some(message),
                     Fact::Direct { .. }
                     | Fact::Group { .. }
                     | Fact::Added { .. }
@@ -449,7 +470,7 @@ impl Chat {
                     .filter(|id| counted && !told.contains(id))
                     .and_then(|id| conversation.message(me, &id).ok());
                 if let Some(message) = message {
-                    let view = self.message(&ask.conversation, message).await?;
+                    let view = self.message(me, &ask.conversation, message).await?;
                     if messages.len() == limit || !fits(&mut room, &view, messages.is_empty()) {
                         break 'full;
                     }
@@ -543,7 +564,7 @@ impl Chat {
         let mut folded = self.folded.lock().await;
         self.write(&mut folded, id, entry).await?;
         let message = folded.conversation(id)?.message(me, message)?;
-        self.message(id, message).await
+        self.message(me, id, message).await
     }
 
     /// Writes `entry` into a conversation there is, once however often it is
@@ -576,9 +597,21 @@ impl Chat {
                     }
                     self.apart(&there, &new).await?;
                 }
-                // An edit says something too. A recall does not, and is
-                // always the writer's to make.
-                Fact::Said { .. } | Fact::Edited { .. } if conversation.group().is_none() => {
+                // It is so already: nothing to write.
+                Fact::Reacted { message, emoji, on }
+                    if conversation
+                        .message(&entry.by, message)?
+                        .reacts(&entry.by, emoji)
+                        == *on =>
+                {
+                    return Ok(());
+                }
+                // An edit and a reaction say something too. A recall does
+                // not, nor does taking a reaction back: they are always
+                // the writer's to make.
+                Fact::Said { .. } | Fact::Edited { .. } | Fact::Reacted { on: true, .. }
+                    if conversation.group().is_none() =>
+                {
                     self.together(&entry.by, &there).await?;
                 }
                 _ => {}
@@ -791,7 +824,7 @@ impl Chat {
     ) -> Result<ConversationView, Fault> {
         let conversation = folded.conversation(id)?;
         let last = match conversation.last(me)? {
-            Some(message) => Some(self.message(id, message).await?),
+            Some(message) => Some(self.message(me, id, message).await?),
             None => None,
         };
         let (kind, name, description) = match conversation.group() {
@@ -813,7 +846,12 @@ impl Chat {
         })
     }
 
-    async fn message(&self, id: &ConversationId, message: &Message) -> Result<MessageView, Fault> {
+    async fn message(
+        &self,
+        me: &Dot,
+        id: &ConversationId,
+        message: &Message,
+    ) -> Result<MessageView, Fault> {
         let blocks = match message.words {
             None => Vec::new(),
             Some(number) => match self.at(id, number).await?.fact {
@@ -833,6 +871,16 @@ impl Chat {
             edits: message.edits,
             edited_at: message.edited_at,
             recalled: message.recalled(),
+            reactions: message
+                .reactions
+                .iter()
+                .map(|r| ReactionView {
+                    emoji: r.emoji.clone(),
+                    count: r.by.len() as u64,
+                    mine: r.by.contains(me),
+                    by: r.by.iter().take(MAX_NAMED).cloned().collect(),
+                })
+                .collect(),
         })
     }
 }

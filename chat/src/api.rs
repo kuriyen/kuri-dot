@@ -146,6 +146,18 @@ pub struct Recall {
     pub message: MessageId,
 }
 
+/// Reacts to `message` with `emoji`, or with `on` false no longer does. It
+/// may be so already.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct React {
+    pub conversation: ConversationId,
+    pub id: MessageId,
+    pub message: MessageId,
+    pub emoji: String,
+    pub on: bool,
+}
+
 /// The asker has read up to `message`. It never goes back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -201,6 +213,19 @@ pub struct MessageView {
     pub edits: u32,
     pub edited_at: Option<u64>,
     pub recalled: bool,
+    /// In the order they were first used.
+    pub reactions: Vec<ReactionView>,
+}
+
+/// The reactions to a message with one emoji.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactionView {
+    pub emoji: String,
+    pub count: u64,
+    /// Whether the asker is among them.
+    pub mine: bool,
+    /// The first of them, [`MAX_NAMED`](crate::chat::MAX_NAMED) at most.
+    pub by: Vec<Dot>,
 }
 
 /// Some of the asker's conversations.
@@ -222,7 +247,7 @@ pub struct MessagePage {
     pub after: Option<Cursor>,
 }
 
-/// The messages said, edited or recalled since a place, each once and as it
+/// The messages said, edited, recalled or reacted to since a place, each once and as it
 /// reads now, in the order they were first touched.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Changed {
@@ -244,7 +269,7 @@ pub struct Changed {
 pub enum Event {
     /// The first: whatever changes after this is told.
     Ready { cursor: Cursor },
-    /// Something was said, edited or recalled in it, someone joined it (the
+    /// Something was said, edited, recalled or reacted to in it, someone joined it (the
     /// asker, perhaps), or the asker read on in it on another device. It may
     /// be told again unchanged.
     Conversation {

@@ -1,6 +1,6 @@
 //! A conversation's rules, through what its log makes of it.
 
-use kuri_dot_chat::conversation::{MAX_EDITS, MAX_MEMBERS};
+use kuri_dot_chat::conversation::{MAX_EDITS, MAX_MEMBERS, MAX_REACTIONS};
 use kuri_dot_chat::{Block, Code, Conversation, Dot, Entry, Fact, Fault, MessageId, Page};
 
 fn dot(s: &str) -> Dot {
@@ -126,6 +126,14 @@ fn removed(members: &[&str]) -> Fact {
     }
 }
 
+fn reacted(message: &str, emoji: &str, on: bool) -> Fact {
+    Fact::Reacted {
+        message: id(message),
+        emoji: emoji.into(),
+        on,
+    }
+}
+
 #[test]
 fn only_those_in_it_write_or_read() {
     let mut log = Log::group("ana", &["bo"]);
@@ -135,6 +143,7 @@ fn only_those_in_it_write_or_read() {
         said(text("x"), Some("m1")),
         edited("m1", text("x")),
         recalled("m1"),
+        reacted("m1", "👍", true),
         added(&["cy"]),
     ] {
         assert_eq!(log.refused("x", "cy", fact), Code::NotFound);
@@ -327,6 +336,60 @@ fn a_recall_leaves_the_message_and_takes_its_words() {
 }
 
 #[test]
+fn a_reaction_is_there_once_until_it_is_taken_back() {
+    let mut log = Log::group("ana", &["bo"]);
+    log.say("m", "ana");
+    let reactions = |log: &Log| -> Vec<(String, Vec<Dot>)> {
+        let message = log.folded.message(&dot("bo"), &id("m")).unwrap();
+        let of = message.reactions.iter();
+        of.map(|r| (r.emoji.clone(), r.by.clone())).collect()
+    };
+    // Two servers may both write the same one: the second changes nothing.
+    for (n, (by, emoji, on)) in [
+        ("bo", "👍", true),
+        ("bo", "👍", true),
+        ("ana", "🎉", true),
+        ("ana", "👍", true),
+        ("bo", "👍", false),
+        ("bo", "👍", false),
+        ("bo", "🍚", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        log.append(&format!("r{n}"), by, reacted("m", emoji, on))
+            .unwrap();
+    }
+    let ana = || vec![dot("ana")];
+    assert_eq!(
+        reactions(&log),
+        [("👍".into(), ana()), ("🎉".into(), ana())]
+    );
+    assert_eq!(
+        log.refused("x", "bo", reacted("m", "a b", true)),
+        Code::BadContent
+    );
+    for n in 2..MAX_REACTIONS {
+        let one = reacted("m", &format!("e{n}"), true);
+        log.append(&format!("e{n}"), "bo", one).unwrap();
+    }
+    assert_eq!(
+        log.refused("y", "bo", reacted("m", "new", true)),
+        Code::TooManyReactions
+    );
+    log.append("z", "bo", reacted("m", "👍", true)).unwrap();
+    log.append("off", "ana", reacted("m", "🎉", false)).unwrap();
+    log.append("on", "bo", reacted("m", "new", true)).unwrap();
+
+    log.append("c", "ana", recalled("m")).unwrap();
+    assert_eq!(reactions(&log), []);
+    assert_eq!(
+        log.refused("late", "bo", reacted("m", "👍", true)),
+        Code::Recalled
+    );
+}
+
+#[test]
 fn an_edit_a_recall_overtook_is_left_out_by_everyone() {
     let mut log = Log::group("ana", &["bo"]);
     log.say("m1", "ana");
@@ -458,6 +521,10 @@ fn an_entry_reads_back_as_it_was_written() {
         (
             recalled("m0"),
             r#"{"id":"m","by":"ana","at":1,"fact":{"fact":"recalled","message":"m0"}}"#,
+        ),
+        (
+            reacted("m0", "👍", true),
+            r#"{"id":"m","by":"ana","at":1,"fact":{"fact":"reacted","message":"m0","emoji":"👍","on":true}}"#,
         ),
         (
             removed(&["bo"]),

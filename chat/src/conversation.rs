@@ -14,6 +14,8 @@
 //!   whichever message of the tree is answered.
 //! - A message is edited or recalled by whoever wrote it. Once recalled it
 //!   is not edited, and it can still be answered: the answers were said.
+//! - Anyone in it reacts to a message, once with each emoji, and takes that
+//!   back. A recall takes a message's reactions with its words.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
@@ -28,6 +30,9 @@ pub const MAX_MEMBERS: usize = 500;
 
 /// How often one message may be edited.
 pub const MAX_EDITS: u32 = 20;
+
+/// How many different reactions one message may have.
+pub const MAX_REACTIONS: usize = 20;
 
 /// The longest name of a group, and the longest description, in characters.
 pub const MAX_NAME: usize = 100;
@@ -86,11 +91,50 @@ pub struct Message {
     pub edits: u32,
     /// When it was last edited.
     pub edited_at: Option<u64>,
+    /// In the order they were first used, none without a dot.
+    pub reactions: Vec<Reaction>,
+}
+
+/// Who reacted to a message with one emoji.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reaction {
+    pub emoji: String,
+    /// Each once, the first first.
+    pub by: Vec<Dot>,
 }
 
 impl Message {
     pub fn recalled(&self) -> bool {
         self.words.is_none()
+    }
+
+    /// Whether `dot` reacts to it with `emoji`.
+    pub fn reacts(&self, dot: &Dot, emoji: &str) -> bool {
+        self.reactions
+            .iter()
+            .any(|r| r.emoji == emoji && r.by.contains(dot))
+    }
+}
+
+impl Message {
+    fn react(&mut self, dot: &Dot, emoji: &str, on: bool) {
+        let there = self.reactions.iter().position(|r| r.emoji == emoji);
+        match (there, on) {
+            (Some(n), true) if !self.reactions[n].by.contains(dot) => {
+                self.reactions[n].by.push(dot.clone());
+            }
+            (None, true) => self.reactions.push(Reaction {
+                emoji: emoji.to_owned(),
+                by: vec![dot.clone()],
+            }),
+            (Some(n), false) => {
+                self.reactions[n].by.retain(|by| by != dot);
+                if self.reactions[n].by.is_empty() {
+                    self.reactions.remove(n);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -217,6 +261,21 @@ impl Conversation {
                 self.check_blocks(blocks)
             }
             Fact::Recalled { message } => self.own(&entry.by, since, message).map(|_| ()),
+            Fact::Reacted { message, emoji, on } => {
+                let message = self.seen(since, message)?;
+                if message.recalled() {
+                    return Err(recalled(&message.id));
+                }
+                blocks::check_emoji(emoji)?;
+                let new = *on && !message.reactions.iter().any(|r| r.emoji == *emoji);
+                if new && message.reactions.len() >= MAX_REACTIONS {
+                    return Err(Fault::new(
+                        Code::TooManyReactions,
+                        format!("{} has {MAX_REACTIONS} different ones", message.id),
+                    ));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -275,6 +334,7 @@ impl Conversation {
                         words: Some(number),
                         edits: 0,
                         edited_at: None,
+                        reactions: Vec::new(),
                     },
                 );
             }
@@ -289,6 +349,11 @@ impl Conversation {
                 let message = self.messages.get_mut(message).expect("checked");
                 message.words = None;
                 message.mentions = Mentions::default();
+                message.reactions = Vec::new();
+            }
+            Fact::Reacted { message, emoji, on } => {
+                let message = self.messages.get_mut(message).expect("checked");
+                message.react(&entry.by, emoji, *on);
             }
         }
         Ok(())
@@ -426,7 +491,7 @@ impl Conversation {
             ));
         }
         if message.recalled() {
-            return Err(Fault::new(Code::Recalled, format!("{id} was recalled")));
+            return Err(recalled(id));
         }
         Ok(message)
     }
@@ -445,6 +510,10 @@ impl Conversation {
             )),
         }
     }
+}
+
+fn recalled(id: &MessageId) -> Fault {
+    Fault::new(Code::Recalled, format!("{id} was recalled"))
 }
 
 fn check_count(members: usize) -> Result<(), Fault> {

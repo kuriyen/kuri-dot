@@ -23,6 +23,8 @@ pub enum Code {
     Recalled,
     /// The message was edited as often as one may be.
     TooManyEdits,
+    /// The message has as many different reactions as one may have.
+    TooManyReactions,
     /// Too many members for one conversation.
     TooManyMembers,
     /// A direct conversation is between its two dots, and stays so.
@@ -47,7 +49,7 @@ pub enum Code {
 }
 
 /// Every code, for tests and documentation.
-pub const CODES: [Code; 16] = [
+pub const CODES: [Code; 17] = [
     Code::NotMember,
     Code::BadId,
     Code::BadContent,
@@ -56,6 +58,7 @@ pub const CODES: [Code; 16] = [
     Code::NotKeeper,
     Code::Recalled,
     Code::TooManyEdits,
+    Code::TooManyReactions,
     Code::TooManyMembers,
     Code::Direct,
     Code::Conflict,
@@ -78,6 +81,7 @@ impl Code {
             Code::NotKeeper => "not_keeper",
             Code::Recalled => "recalled",
             Code::TooManyEdits => "too_many_edits",
+            Code::TooManyReactions => "too_many_reactions",
             Code::TooManyMembers => "too_many_members",
             Code::Direct => "direct",
             Code::Conflict => "conflict",

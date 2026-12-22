@@ -75,6 +75,8 @@ the log.
 - Replies make a tree, and a tree is one thread, named by its first message.
 - A message is edited, up to 20 times, or recalled by whoever wrote it. The
   log keeps what it said before; no answer shows it.
+- Anyone in a conversation reacts to its messages, with up to 20 different
+  emoji to one message.
 - A message is a list of blocks: text, code, a mention, a link.
 - Whoever writes picks the id of what they write, at random. Sent again
   under the same id, it is written once.
@@ -92,8 +94,9 @@ what only reads.
 | `chat.list`, `chat.get` | the asker's conversations, last active first; one of them |
 | `chat.messages` | a page of a conversation, or of one thread |
 | `chat.say`, `chat.edit`, `chat.recall` | says something, changes it, takes it back |
+| `chat.react` | reacts to a message with an emoji, or no longer does |
 | `chat.read` | notes how far the asker has read |
-| `chat.changes` | the messages said, edited or recalled in a conversation since a place in it |
+| `chat.changes` | the messages said, edited, recalled or reacted to in a conversation since a place in it |
 | `chat.follow` | opened, not called: tells which conversations change, as they do |
 
 ### Following

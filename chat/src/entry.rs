@@ -68,4 +68,10 @@ pub enum Fact {
     /// The message is taken back: that it was there is still shown, what it
     /// said is not.
     Recalled { message: MessageId },
+    /// The writer answers the message with `emoji`, or no longer does.
+    Reacted {
+        message: MessageId,
+        emoji: String,
+        on: bool,
+    },
 }

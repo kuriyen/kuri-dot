@@ -42,6 +42,7 @@ pub const MESSAGES: &str = "chat.messages";
 pub const SAY: &str = "chat.say";
 pub const EDIT: &str = "chat.edit";
 pub const RECALL: &str = "chat.recall";
+pub const REACT: &str = "chat.react";
 pub const READ: &str = "chat.read";
 pub const CHANGES: &str = "chat.changes";
 /// The only one that is opened, not called: see [`crate::follow`].
@@ -49,8 +50,9 @@ pub const FOLLOW: &str = "chat.follow";
 
 /// Every method, each a member's: for whoever pairs a device to widen or
 /// narrow what it may call.
-pub const METHODS: [&str; 13] = [
-    DIRECT, GROUP, ADD, REMOVE, GET, LIST, MESSAGES, SAY, EDIT, RECALL, READ, CHANGES, FOLLOW,
+pub const METHODS: [&str; 14] = [
+    DIRECT, GROUP, ADD, REMOVE, GET, LIST, MESSAGES, SAY, EDIT, RECALL, REACT, READ, CHANGES,
+    FOLLOW,
 ];
 
 /// Chat, served to the home.
@@ -114,6 +116,7 @@ impl Service for ChatService {
                 SAY => answer(chat.say(me, decode(args)?).await),
                 EDIT => answer(chat.edit(me, decode(args)?).await),
                 RECALL => answer(chat.recall(me, decode(args)?).await),
+                REACT => answer(chat.react(me, decode(args)?).await),
                 READ => answer(chat.read(me, decode(args)?).await),
                 CHANGES => answer(chat.changes(me, decode(args)?).await),
                 _ => Err(AppError::NoSuchMethod(method)),

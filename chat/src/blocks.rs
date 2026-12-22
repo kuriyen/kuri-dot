@@ -78,6 +78,24 @@ pub fn check(blocks: &[Block]) -> Result<(), Fault> {
     Ok(())
 }
 
+/// The most bytes of a reaction. One emoji may be made of many characters:
+/// a family of four with skin tones is 41 bytes.
+pub const MAX_EMOJI: usize = 64;
+
+/// Refuses a reaction that is not one thing to show. Whether it is an emoji
+/// is not asked: there are new ones every year, and a client that cannot
+/// draw one shows it as text.
+pub fn check_emoji(emoji: &str) -> Result<(), Fault> {
+    let odd = |c: char| c.is_control() || c.is_whitespace();
+    if emoji.is_empty() || emoji.len() > MAX_EMOJI || emoji.chars().any(odd) {
+        return Err(Fault::new(
+            Code::BadContent,
+            format!("{emoji:?} is not a reaction: 1 to {MAX_EMOJI} bytes, no spaces"),
+        ));
+    }
+    Ok(())
+}
+
 /// A link opens where the reader is, so only the kinds that open a page or
 /// a letter are let through: never `javascript:`, `file:` or an app's own.
 fn is_web(url: &str) -> bool {
@@ -165,6 +183,16 @@ mod tests {
                 Code::BadContent,
                 "{bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_reaction_is_one_thing() {
+        for good in ["👍", "👩🏽‍👩🏽‍👧🏽‍👦🏽", "❤️", "+1"] {
+            check_emoji(good).unwrap();
+        }
+        for bad in ["", " ", "👍 👍", "a\n", &"👍".repeat(17)] {
+            assert!(check_emoji(bad).is_err(), "{bad:?}");
         }
     }
 

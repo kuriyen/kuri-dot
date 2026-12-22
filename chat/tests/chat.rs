@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use kuri_dot_chat::api::{
     Add, Changed, Changes, ConversationView, Cursor, Direct, Edit, Event, Get, Group, Kind, List,
-    MessageView, Messages, Read, Recall, Remove, Say,
+    MessageView, Messages, React, Read, Recall, Remove, Say,
 };
-use kuri_dot_chat::chat::{Apart, MAX_ANSWER, MAX_PAGE};
+use kuri_dot_chat::chat::{Apart, MAX_ANSWER, MAX_NAMED, MAX_PAGE};
 use kuri_dot_chat::store::{self, Answer, Change, Memory, Row, Store, StoreError};
 use kuri_dot_chat::{Block, Chat, Code, ConversationId, Directory, Dot, Fault, MessageId};
 
@@ -1005,4 +1005,72 @@ async fn others_are_taken_out_by_the_keeper_or_once_they_are_gone() {
         (now.members, now.keeper),
         (vec![bo.clone(), dot("di")], Some(bo))
     );
+}
+
+#[tokio::test]
+async fn a_reaction_is_heard_of_and_counts_as_no_message() {
+    let home = Home::new();
+    let everyone: Vec<String> = (0..12).map(|n| format!("p{n:02}")).collect();
+    let names: Vec<&str> = everyone.iter().map(String::as_str).collect();
+    let g = home.group("ana", &names).await;
+    home.say(&g, "ana", "m").await;
+    let react = |name: &str, on: bool| React {
+        conversation: g.clone(),
+        id: id(name),
+        message: id("m"),
+        emoji: "👍".into(),
+        on,
+    };
+    let (start, place) = (
+        now(&home.chat, "ana").await,
+        home.get("ana", &g).await.place,
+    );
+    for by in &names {
+        let seen = home.chat.react(&dot(by), react(by, true)).await.unwrap();
+        assert!(seen.reactions[0].mine);
+    }
+    let (told, after) = updates(&home.chat, "ana", &start).await;
+    assert_eq!((told.len(), told[0].unread), (1, 0));
+    let changed = changes(&home.chat, "ana", &g, &place).await;
+    let [message] = &changed.messages[..] else {
+        panic!("told more than once: {changed:?}");
+    };
+    let reaction = &message.reactions[0];
+    assert_eq!((reaction.count, reaction.mine), (12, false));
+    assert_eq!(reaction.by.len(), MAX_NAMED);
+
+    // As it is already: nothing is written, so nobody is woken.
+    let first = dot(names[0]);
+    home.chat.react(&first, react("again", true)).await.unwrap();
+    assert_eq!(updates(&home.chat, "ana", &after).await.0, []);
+    // Taken back; then the first one sent again changes nothing.
+    home.chat.react(&first, react("off", false)).await.unwrap();
+    let late = home.chat.react(&first, react(names[0], true)).await;
+    assert_eq!(late.unwrap().reactions[0].count, 11);
+    let outside = home.chat.react(&dot("cy"), react("x", true)).await;
+    assert_eq!(code(outside), Code::NotFound);
+}
+
+#[tokio::test]
+async fn those_kept_apart_no_longer_react_and_may_take_back() {
+    let home = Home::new();
+    let (ana, with) = (dot("ana"), dot("bo"));
+    let direct = home.chat.direct(&ana, Direct { with }).await.unwrap().id;
+    home.say(&direct, "bo", "m").await;
+    let react = |name: &str, emoji: &str, on: bool| React {
+        conversation: direct.clone(),
+        id: id(name),
+        message: id("m"),
+        emoji: emoji.into(),
+        on,
+    };
+    home.chat
+        .react(&ana, react("r1", "👍", true))
+        .await
+        .unwrap();
+    home.directory.part("ana", "bo");
+    let more = home.chat.react(&ana, react("r2", "🎉", true)).await;
+    assert_eq!(code(more), Code::Unreachable);
+    let back = home.chat.react(&ana, react("r3", "👍", false)).await;
+    assert_eq!(back.unwrap().reactions, []);
 }
