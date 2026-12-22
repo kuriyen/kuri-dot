@@ -24,10 +24,18 @@ pub enum Code {
     Direct,
     /// The id was used already, for something else.
     Conflict,
+    /// Two dots that may not be in one conversation, by the host's rules, or
+    /// one that does not exist: the two are not told apart.
+    Unreachable,
+    /// What was asked does not go together, or a cursor is not chat's.
+    BadRequest,
+    /// Chat's own storage failed. Asked again under the same id, a write is
+    /// still written once.
+    Storage,
 }
 
 /// Every code, for tests and documentation.
-pub const CODES: [Code; 9] = [
+pub const CODES: [Code; 12] = [
     Code::BadId,
     Code::BadContent,
     Code::NotFound,
@@ -37,6 +45,9 @@ pub const CODES: [Code; 9] = [
     Code::TooManyMembers,
     Code::Direct,
     Code::Conflict,
+    Code::Unreachable,
+    Code::BadRequest,
+    Code::Storage,
 ];
 
 impl Code {
@@ -52,6 +63,9 @@ impl Code {
             Code::TooManyMembers => "too_many_members",
             Code::Direct => "direct",
             Code::Conflict => "conflict",
+            Code::Unreachable => "unreachable",
+            Code::BadRequest => "bad_request",
+            Code::Storage => "storage",
         }
     }
 

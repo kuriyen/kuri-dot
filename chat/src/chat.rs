@@ -1,0 +1,688 @@
+//! Chat over a [`Store`]: what is asked, checked against the rules, written
+//! to a log, and answered from the log.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+
+use crate::api::{
+    Add, ConversationView, Conversations, Cursor, Direct, Edit, Get, Group, Kind, List,
+    MessagePage, MessageView, Messages, Read, Recall, Say,
+};
+use crate::conversation::{Conversation, Message, Page, Written};
+use crate::entry::{Entry, Fact};
+use crate::fault::{Code, Fault};
+use crate::id::{ConversationId, Dot, MessageId};
+use crate::store::{Row, Store, StoreError};
+
+/// The most messages, or conversations, in one answer, and how many if the
+/// asker does not say.
+pub const MAX_PAGE: usize = 100;
+const PAGE: usize = 50;
+
+/// The most bytes of messages or conversations in one answer, as JSON. What
+/// would go over it waits for the next page; one alone always fits, being
+/// smaller than this by the rules. A transport's frame must hold it.
+pub const MAX_ANSWER: usize = 512 * 1024;
+
+/// How much is read from the store at a time.
+const ROWS: usize = 500;
+
+/// The entry that begins a direct conversation, whichever of its two dots
+/// begins it: its id is this, so of two that begin it at once one is written.
+const BEGIN: &str = "begin";
+
+/// Whom a dot may be in a conversation with. The host's to say.
+pub trait Directory: Send + Sync {
+    /// Two dots that may not be in one conversation, if there are any once
+    /// `new` join `there`: one of `new`, and one of either. Nobody may be
+    /// with a new one that does not exist, or no longer does. One of `there`
+    /// that is gone since keeps nobody out: a group outlives its members.
+    ///
+    /// Asked when a group is made or grows, and again at everything said in a
+    /// direct conversation, so that taking a dot's leave away ends that one.
+    /// No dot is in both lists, nor twice in one; `new` may be empty.
+    fn apart<'a>(&'a self, there: &'a [Dot], new: &'a [Dot]) -> Apart<'a>;
+}
+
+/// What a [`Directory`] answers with.
+pub type Apart<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<(Dot, Dot)>, StoreError>> + Send + 'a>>;
+
+/// Chat, for a host that has proved who is asking: the `me` of every method
+/// is never something a request says of itself.
+pub struct Chat {
+    store: Arc<dyn Store>,
+    directory: Arc<dyn Directory>,
+    clock: Box<dyn Fn() -> u64 + Send + Sync>,
+    /// Every log folded, brought up to the store's newest change at each
+    /// request. A store may have other writers than this one.
+    folded: Mutex<Folded>,
+}
+
+impl std::fmt::Debug for Chat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Chat").finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct Folded {
+    /// The store's newest change folded.
+    change: u64,
+    conversations: HashMap<ConversationId, Conversation>,
+    /// Which conversations a dot is in.
+    of: HashMap<Dot, BTreeSet<ConversationId>>,
+    marks: HashMap<Dot, Marks>,
+}
+
+/// How far a dot has read, folded from a log of its own.
+#[derive(Default)]
+struct Marks {
+    newest: u64,
+    read: BTreeMap<ConversationId, u64>,
+}
+
+/// An entry of a dot's own log: it has read `conversation` up to `number`.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mark {
+    conversation: ConversationId,
+    number: u64,
+}
+
+const TALK: &str = "talk/";
+const DOT: &str = "dot/";
+
+fn talk(id: &ConversationId) -> String {
+    format!("{TALK}{id}")
+}
+
+impl Chat {
+    /// Chat over `store`, with `clock` for the time in Unix milliseconds.
+    pub fn new(
+        store: Arc<dyn Store>,
+        directory: Arc<dyn Directory>,
+        clock: impl Fn() -> u64 + Send + Sync + 'static,
+    ) -> Chat {
+        Chat {
+            store,
+            directory,
+            clock: Box::new(clock),
+            folded: Mutex::default(),
+        }
+    }
+
+    /// The direct conversation of `me` and another, begun if there is none.
+    pub async fn direct(&self, me: &Dot, ask: Direct) -> Result<ConversationView, Fault> {
+        let id = ConversationId::direct(me, &ask.with);
+        let mut folded = self.folded.lock().await;
+        self.follow(&mut folded).await?;
+        if !folded.conversations.contains_key(&id) {
+            self.together(me, [&ask.with]).await?;
+            let entry = self.entry(BEGIN.parse()?, me, Fact::Direct { with: ask.with });
+            Conversation::begin(1, &entry)?;
+            self.append(&mut folded, &id, &entry).await?;
+        }
+        self.view(&folded, me, &id).await
+    }
+
+    /// Makes a group.
+    pub async fn group(&self, me: &Dot, ask: Group) -> Result<ConversationView, Fault> {
+        let id = ConversationId::group(me, &ask.id);
+        let fact = Fact::Group {
+            name: ask.name,
+            description: ask.description,
+            members: each_once(ask.members),
+        };
+        let entry = self.entry(ask.id, me, fact);
+        let mut folded = self.folded.lock().await;
+        self.follow(&mut folded).await?;
+        if !folded.conversations.contains_key(&id) {
+            Conversation::begin(1, &entry)?;
+            let Fact::Group { members, .. } = &entry.fact else {
+                unreachable!("made above")
+            };
+            self.together(me, members).await?;
+            self.append(&mut folded, &id, &entry).await?;
+        }
+        self.settled(&folded, &id, &entry).await?;
+        self.view(&folded, me, &id).await
+    }
+
+    /// Adds dots to a group.
+    pub async fn add(&self, me: &Dot, ask: Add) -> Result<ConversationView, Fault> {
+        let entry = self.entry(
+            ask.id,
+            me,
+            Fact::Added {
+                members: each_once(ask.members),
+            },
+        );
+        let mut folded = self.folded.lock().await;
+        self.write(&mut folded, &ask.conversation, &entry).await?;
+        self.view(&folded, me, &ask.conversation).await
+    }
+
+    /// Says something.
+    pub async fn say(&self, me: &Dot, ask: Say) -> Result<MessageView, Fault> {
+        let message = ask.id.clone();
+        let entry = self.entry(
+            ask.id,
+            me,
+            Fact::Said {
+                blocks: ask.blocks,
+                reply_to: ask.reply_to,
+            },
+        );
+        self.tell(me, &ask.conversation, &message, &entry).await
+    }
+
+    /// Edits a message.
+    pub async fn edit(&self, me: &Dot, ask: Edit) -> Result<MessageView, Fault> {
+        let message = ask.message.clone();
+        let entry = self.entry(
+            ask.id,
+            me,
+            Fact::Edited {
+                message: ask.message,
+                blocks: ask.blocks,
+            },
+        );
+        self.tell(me, &ask.conversation, &message, &entry).await
+    }
+
+    /// Takes a message back.
+    pub async fn recall(&self, me: &Dot, ask: Recall) -> Result<MessageView, Fault> {
+        let message = ask.message.clone();
+        let entry = self.entry(
+            ask.id,
+            me,
+            Fact::Recalled {
+                message: ask.message,
+            },
+        );
+        self.tell(me, &ask.conversation, &message, &entry).await
+    }
+
+    /// Notes how far `me` has read, for all their devices.
+    pub async fn read(&self, me: &Dot, ask: Read) -> Result<ConversationView, Fault> {
+        let mut folded = self.folded.lock().await;
+        self.follow(&mut folded).await?;
+        let number = folded
+            .conversation(&ask.conversation)?
+            .message(me, &ask.message)?
+            .number;
+        if number > folded.read(me, &ask.conversation) {
+            let id = format!("{}_{number}", ask.conversation);
+            let mark = Mark {
+                conversation: ask.conversation.clone(),
+                number,
+            };
+            let body = serde_json::to_string(&mark).expect("a mark serializes");
+            self.store
+                .append(&format!("{DOT}{me}"), &id, &body)
+                .await
+                .map_err(storage)?;
+            self.follow(&mut folded).await?;
+        }
+        self.view(&folded, me, &ask.conversation).await
+    }
+
+    /// One conversation of `me`'s.
+    pub async fn get(&self, me: &Dot, ask: Get) -> Result<ConversationView, Fault> {
+        let mut folded = self.folded.lock().await;
+        self.follow(&mut folded).await?;
+        self.view(&folded, me, &ask.conversation).await
+    }
+
+    /// `me`'s conversations, the last active first.
+    pub async fn list(&self, me: &Dot, ask: List) -> Result<Conversations, Fault> {
+        let after = ask.after.map(|c| Active::parse(&c)).transpose()?;
+        let limit = limit(ask.limit);
+        let mut folded = self.folded.lock().await;
+        self.follow(&mut folded).await?;
+        let mut active: Vec<Active> = Vec::new();
+        for id in folded.of.get(me).into_iter().flatten() {
+            let conversation = folded.conversation(id)?;
+            let at = match conversation.last(me)? {
+                Some(message) => message.at,
+                None => conversation.made_at(),
+            };
+            active.push(Active(at, id.clone()));
+        }
+        active.sort_by(|a, b| b.cmp(a));
+        active.retain(|one| after.as_ref().is_none_or(|after| one < after));
+        let mut conversations = Vec::new();
+        let mut next = None;
+        let mut room = MAX_ANSWER;
+        for (n, one) in active.iter().enumerate() {
+            let view = self.view(&folded, me, &one.1).await?;
+            if n == limit || !fits(&mut room, &view, n == 0) {
+                next = Some(active[n - 1].cursor());
+                break;
+            }
+            conversations.push(view);
+        }
+        Ok(Conversations {
+            conversations,
+            next,
+        })
+    }
+
+    /// Some of a conversation's messages.
+    pub async fn messages(&self, me: &Dot, ask: Messages) -> Result<MessagePage, Fault> {
+        let page = match (&ask.before, &ask.after) {
+            (None, None) => Page::Newest,
+            (Some(before), None) => Page::Before(place(before)?),
+            (None, Some(after)) => Page::After(place(after)?),
+            (Some(_), Some(_)) => {
+                return Err(Fault::new(
+                    Code::BadRequest,
+                    "before a cursor or after one, not both",
+                ));
+            }
+        };
+        let mut folded = self.folded.lock().await;
+        self.follow(&mut folded).await?;
+        let conversation = folded.conversation(&ask.conversation)?;
+        let found = conversation.list(me, ask.thread.as_ref(), page, limit(ask.limit))?;
+        // Filled from the end the asker is at, so that what is left out for
+        // its size is what the next page begins with.
+        let onward = matches!(page, Page::After(_));
+        let nearest: Vec<&Message> = if onward {
+            found
+        } else {
+            found.into_iter().rev().collect()
+        };
+        let mut messages = Vec::with_capacity(nearest.len());
+        let mut room = MAX_ANSWER;
+        for message in &nearest {
+            let view = self.message(&ask.conversation, message).await?;
+            if !fits(&mut room, &view, messages.is_empty()) {
+                break;
+            }
+            messages.push(view);
+        }
+        let at = |message: &Message| Cursor(message.number.to_string());
+        let near = nearest.first().map(|m| at(m));
+        let far = messages.len().checked_sub(1).map(|n| at(nearest[n]));
+        let (before, after) = if onward { (near, far) } else { (far, near) };
+        let after = after.or(ask.after);
+        if !onward {
+            messages.reverse();
+        }
+        Ok(MessagePage {
+            messages,
+            before,
+            after,
+        })
+    }
+
+    /// Writes `entry` and answers with `message` as it reads then.
+    async fn tell(
+        &self,
+        me: &Dot,
+        id: &ConversationId,
+        message: &MessageId,
+        entry: &Entry,
+    ) -> Result<MessageView, Fault> {
+        let mut folded = self.folded.lock().await;
+        self.write(&mut folded, id, entry).await?;
+        let message = folded.conversation(id)?.message(me, message)?;
+        self.message(id, message).await
+    }
+
+    /// Writes `entry` into a conversation there is, once however often it is
+    /// sent, if it is allowed.
+    async fn write(
+        &self,
+        folded: &mut Folded,
+        id: &ConversationId,
+        entry: &Entry,
+    ) -> Result<(), Fault> {
+        self.follow(folded).await?;
+        let conversation = folded.conversation(id)?;
+        // Someone outside learns nothing, not even that an id is taken.
+        if !conversation.sees(&entry.by, conversation.newest()) {
+            return Err(unknown());
+        }
+        if conversation.written(&entry.id).is_none() {
+            conversation.check(entry)?;
+            let there: Vec<Dot> = conversation.members().cloned().collect();
+            match &entry.fact {
+                Fact::Added { members } => {
+                    let new: Vec<Dot> = members
+                        .iter()
+                        .filter(|dot| !there.contains(dot))
+                        .cloned()
+                        .collect();
+                    // Nobody new: nothing to write.
+                    if new.is_empty() {
+                        return Ok(());
+                    }
+                    self.apart(&there, &new).await?;
+                }
+                // An edit says something too. A recall does not, and is
+                // always the writer's to make.
+                Fact::Said { .. } | Fact::Edited { .. } if conversation.group().is_none() => {
+                    self.together(&entry.by, &there).await?;
+                }
+                _ => {}
+            }
+            self.append(folded, id, entry).await?;
+        }
+        self.settled(folded, id, entry).await
+    }
+
+    /// Appends `entry` and folds what is in the log then.
+    async fn append(
+        &self,
+        folded: &mut Folded,
+        id: &ConversationId,
+        entry: &Entry,
+    ) -> Result<(), Fault> {
+        let body = serde_json::to_string(entry).expect("an entry serializes");
+        self.store
+            .append(&talk(id), entry.id.as_str(), &body)
+            .await
+            .map_err(storage)?;
+        self.follow(folded).await
+    }
+
+    /// Whether the log holds `entry` and it counted. Not if its id is
+    /// another entry's, nor if something written first made it no longer
+    /// allowed.
+    async fn settled(
+        &self,
+        folded: &Folded,
+        id: &ConversationId,
+        entry: &Entry,
+    ) -> Result<(), Fault> {
+        let Some(Written { number, refused }) = folded.conversation(id)?.written(&entry.id) else {
+            return Err(Fault::new(
+                Code::Storage,
+                format!("{} was written and is not in the log", entry.id),
+            ));
+        };
+        if !self.at(id, *number).await?.same(entry) {
+            return Err(Fault::new(
+                Code::Conflict,
+                format!("{} was used for something else", entry.id),
+            ));
+        }
+        match refused {
+            Some(fault) => Err(fault.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// Folds every log as far as the store has it.
+    async fn follow(&self, folded: &mut Folded) -> Result<(), Fault> {
+        loop {
+            let changes = self
+                .store
+                .changes(folded.change, ROWS)
+                .await
+                .map_err(storage)?;
+            if changes.is_empty() {
+                return Ok(());
+            }
+            for change in changes {
+                if let Some(id) = change.log.strip_prefix(TALK) {
+                    let id = id.parse().map_err(|f| broken(&change.log, 0, f))?;
+                    self.follow_talk(folded, &change.log, id).await?;
+                } else if let Some(dot) = change.log.strip_prefix(DOT) {
+                    let dot = dot.parse().map_err(|f| broken(&change.log, 0, f))?;
+                    self.follow_marks(folded, &change.log, dot).await?;
+                }
+                folded.change = change.change;
+            }
+        }
+    }
+
+    async fn follow_talk(
+        &self,
+        folded: &mut Folded,
+        log: &str,
+        id: ConversationId,
+    ) -> Result<(), Fault> {
+        loop {
+            let newest = folded
+                .conversations
+                .get(&id)
+                .map_or(0, Conversation::newest);
+            let rows = self.store.read(log, newest, ROWS).await.map_err(storage)?;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            for row in rows {
+                let entry = entry_of(log, &row)?;
+                let joined: Vec<Dot> = match folded.conversations.get_mut(&id) {
+                    None => {
+                        let begun = Conversation::begin(row.number, &entry)
+                            .map_err(|f| broken(log, row.number, f))?;
+                        let members = begun.members().cloned().collect();
+                        folded.conversations.insert(id.clone(), begun);
+                        members
+                    }
+                    // Left out if it is refused, and noted as that.
+                    Some(conversation) => {
+                        match (conversation.apply(row.number, &entry), entry.fact) {
+                            (Ok(()), Fact::Added { members }) => members,
+                            _ => Vec::new(),
+                        }
+                    }
+                };
+                for dot in joined {
+                    folded.of.entry(dot).or_default().insert(id.clone());
+                }
+            }
+        }
+    }
+
+    async fn follow_marks(&self, folded: &mut Folded, log: &str, dot: Dot) -> Result<(), Fault> {
+        let marks = folded.marks.entry(dot).or_default();
+        loop {
+            let rows = self
+                .store
+                .read(log, marks.newest, ROWS)
+                .await
+                .map_err(storage)?;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            for row in rows {
+                let mark: Mark =
+                    serde_json::from_str(&row.body).map_err(|e| broken(log, row.number, e))?;
+                let read = marks.read.entry(mark.conversation).or_default();
+                // Two devices may write out of order: the furthest counts.
+                *read = mark.number.max(*read);
+                marks.newest = row.number;
+            }
+        }
+    }
+
+    /// Refuses `others` that may not be in one conversation with `me` and
+    /// each other. `me` among them is no other.
+    async fn together(
+        &self,
+        me: &Dot,
+        others: impl IntoIterator<Item = &Dot>,
+    ) -> Result<(), Fault> {
+        let others: Vec<Dot> = others.into_iter().filter(|o| *o != me).cloned().collect();
+        self.apart(std::slice::from_ref(me), &others).await
+    }
+
+    /// Refuses `new` that may not join `there`.
+    async fn apart(&self, there: &[Dot], new: &[Dot]) -> Result<(), Fault> {
+        match self.directory.apart(there, new).await.map_err(storage)? {
+            None => Ok(()),
+            Some((one, other)) => Err(Fault::new(
+                Code::Unreachable,
+                format!("{one} and {other} cannot be in one conversation"),
+            )),
+        }
+    }
+
+    fn entry(&self, id: MessageId, by: &Dot, fact: Fact) -> Entry {
+        Entry {
+            id,
+            by: by.clone(),
+            at: (self.clock)(),
+            fact,
+        }
+    }
+
+    /// The entry a conversation's log holds under `number`.
+    async fn at(&self, id: &ConversationId, number: u64) -> Result<Entry, Fault> {
+        let log = talk(id);
+        let rows = self
+            .store
+            .read(&log, number - 1, 1)
+            .await
+            .map_err(storage)?;
+        match rows.first() {
+            Some(row) if row.number == number => entry_of(&log, row),
+            _ => Err(broken(&log, number, "it is gone")),
+        }
+    }
+
+    async fn view(
+        &self,
+        folded: &Folded,
+        me: &Dot,
+        id: &ConversationId,
+    ) -> Result<ConversationView, Fault> {
+        let conversation = folded.conversation(id)?;
+        let last = match conversation.last(me)? {
+            Some(message) => Some(self.message(id, message).await?),
+            None => None,
+        };
+        let (kind, name, description) = match conversation.group() {
+            Some(group) => (Kind::Group, group.name.clone(), group.description.clone()),
+            None => (Kind::Direct, String::new(), String::new()),
+        };
+        Ok(ConversationView {
+            id: id.clone(),
+            kind,
+            name,
+            description,
+            members: conversation.members().cloned().collect(),
+            made_by: conversation.made_by().clone(),
+            made_at: conversation.made_at(),
+            last,
+            unread: conversation.unread(me, folded.read(me, id))? as u64,
+        })
+    }
+
+    async fn message(&self, id: &ConversationId, message: &Message) -> Result<MessageView, Fault> {
+        let blocks = match message.words {
+            None => Vec::new(),
+            Some(number) => match self.at(id, number).await?.fact {
+                Fact::Said { blocks, .. } | Fact::Edited { blocks, .. } => blocks,
+                _ => return Err(broken(&talk(id), number, "it is no message")),
+            },
+        };
+        Ok(MessageView {
+            id: message.id.clone(),
+            conversation: id.clone(),
+            by: message.by.clone(),
+            at: message.at,
+            blocks,
+            mentions: message.mentions.clone(),
+            reply_to: message.reply_to.clone(),
+            thread: message.thread.clone(),
+            edits: message.edits,
+            edited_at: message.edited_at,
+            recalled: message.recalled(),
+        })
+    }
+}
+
+impl Folded {
+    fn conversation(&self, id: &ConversationId) -> Result<&Conversation, Fault> {
+        self.conversations.get(id).ok_or_else(unknown)
+    }
+
+    /// The number up to which `dot` has read the conversation.
+    fn read(&self, dot: &Dot, id: &ConversationId) -> u64 {
+        self.marks
+            .get(dot)
+            .and_then(|marks| marks.read.get(id))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// When a conversation was last active, for the order they are listed in.
+/// The id settles two of the same moment.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Active(u64, ConversationId);
+
+impl Active {
+    fn cursor(&self) -> Cursor {
+        Cursor(format!("{}.{}", self.0, self.1))
+    }
+
+    fn parse(cursor: &Cursor) -> Result<Active, Fault> {
+        cursor
+            .0
+            .split_once('.')
+            .and_then(|(at, id)| Some(Active(at.parse().ok()?, id.parse().ok()?)))
+            .ok_or_else(|| not_ours(cursor))
+    }
+}
+
+fn place(cursor: &Cursor) -> Result<u64, Fault> {
+    cursor.0.parse().map_err(|_| not_ours(cursor))
+}
+
+fn not_ours(cursor: &Cursor) -> Fault {
+    Fault::new(
+        Code::BadRequest,
+        format!("{:?} is not a cursor from here", cursor.0),
+    )
+}
+
+fn limit(asked: Option<u32>) -> usize {
+    asked.map_or(PAGE, |n| (n as usize).clamp(1, MAX_PAGE))
+}
+
+/// Whether `view` still goes into an answer with `room` left, which it then
+/// takes. The first always does, or a page could be empty and never end.
+fn fits(room: &mut usize, view: &impl Serialize, first: bool) -> bool {
+    let bytes = serde_json::to_vec(view).expect("a view serializes").len();
+    let fits = first || bytes <= *room;
+    *room = room.saturating_sub(bytes);
+    fits
+}
+
+/// The dots in one order, each once: how often one is named, and where,
+/// makes no difference to what is asked, a retry included.
+fn each_once(dots: Vec<Dot>) -> Vec<Dot> {
+    BTreeSet::from_iter(dots).into_iter().collect()
+}
+
+/// What someone outside a conversation is told, there or not.
+fn unknown() -> Fault {
+    Fault::new(Code::NotFound, "no such conversation")
+}
+
+fn entry_of(log: &str, row: &Row) -> Result<Entry, Fault> {
+    serde_json::from_str(&row.body).map_err(|e| broken(log, row.number, e))
+}
+
+fn storage(e: StoreError) -> Fault {
+    Fault::new(Code::Storage, e.to_string())
+}
+
+/// The log holds something chat did not write there. It is not served
+/// around: what it says cannot be known.
+fn broken(log: &str, number: u64, why: impl std::fmt::Display) -> Fault {
+    Fault::new(Code::Storage, format!("{log}, entry {number}: {why}"))
+}

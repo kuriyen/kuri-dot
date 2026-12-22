@@ -43,7 +43,17 @@ pub struct Conversation {
     order: BTreeMap<u64, MessageId>,
     /// Each thread's messages in the log's order, its root among them.
     threads: BTreeMap<MessageId, BTreeSet<u64>>,
+    /// Every entry of the log by its writer's name for it.
+    written: BTreeMap<MessageId, Written>,
     newest: u64,
+}
+
+/// What became of an entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written {
+    pub number: u64,
+    /// Why it was left out, if it was.
+    pub refused: Option<Fault>,
 }
 
 /// What a group is called.
@@ -129,6 +139,13 @@ impl Conversation {
             messages: BTreeMap::new(),
             order: BTreeMap::new(),
             threads: BTreeMap::new(),
+            written: BTreeMap::from([(
+                entry.id.clone(),
+                Written {
+                    number,
+                    refused: None,
+                },
+            )]),
             newest: number,
         })
     }
@@ -187,7 +204,15 @@ impl Conversation {
     pub fn apply(&mut self, number: u64, entry: &Entry) -> Result<(), Fault> {
         debug_assert!(number > self.newest);
         self.newest = number;
-        self.check(entry)?;
+        let checked = self.check(entry);
+        self.written.insert(
+            entry.id.clone(),
+            Written {
+                number,
+                refused: checked.as_ref().err().cloned(),
+            },
+        );
+        checked?;
         match &entry.fact {
             Fact::Direct { .. } | Fact::Group { .. } => {
                 unreachable!("refused by check: a conversation begins once")
@@ -263,6 +288,11 @@ impl Conversation {
     /// The newest number folded, an entry left out included.
     pub fn newest(&self) -> u64 {
         self.newest
+    }
+
+    /// What became of the entry its writer named `id`, if there is one.
+    pub fn written(&self, id: &MessageId) -> Option<&Written> {
+        self.written.get(id)
     }
 
     /// Whether `reader` sees what the log holds under `number`.

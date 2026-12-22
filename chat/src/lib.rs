@@ -1,8 +1,10 @@
 //! Chat between dots: one to one and in groups, a person or an agent alike.
 //!
-//! This crate is chat's contract and its rules, and nothing else. It does
-//! not know what a household or an organisation is, how a request arrives or
-//! where a log is kept: its host says who is asking and whom they may reach.
+//! This crate is chat's contract ([`api`]), its rules ([`conversation`]) and
+//! the two put together over a log ([`Chat`]). It does not know what a
+//! household or an organisation is, how a request arrives or where a log is
+//! kept: its host says who is asking, whom they may reach ([`Directory`])
+//! and keeps the logs ([`Store`]).
 //!
 //! **The log is the truth.** A conversation is a numbered log of [`Entry`]s,
 //! only ever appended to; an edit, a recall and a new member are later
@@ -16,14 +18,19 @@
 //! and changes nothing, and since the rules look only at the log, everyone
 //! who folds it leaves out the same ones.
 
+pub mod api;
 pub mod blocks;
+pub mod chat;
 pub mod conversation;
 pub mod entry;
 pub mod fault;
 pub mod id;
+pub mod store;
 
 pub use blocks::Block;
+pub use chat::{Chat, Directory};
 pub use conversation::{Conversation, Message, Page};
 pub use entry::{Entry, Fact};
 pub use fault::{Code, Fault};
 pub use id::{ConversationId, Dot, MessageId};
+pub use store::{Store, StoreError};

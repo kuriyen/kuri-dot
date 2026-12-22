@@ -1,0 +1,628 @@
+//! Chat over a store, as a host asks it.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use kuri_dot_chat::api::{
+    Add, ConversationView, Cursor, Direct, Edit, Get, Group, Kind, List, MessageView, Messages,
+    Read, Recall, Say,
+};
+use kuri_dot_chat::chat::{Apart, MAX_ANSWER, MAX_PAGE};
+use kuri_dot_chat::store::{self, Answer, Change, Memory, Row, Store, StoreError};
+use kuri_dot_chat::{Block, Chat, Code, ConversationId, Directory, Dot, Fault, MessageId};
+
+fn dot(s: &str) -> Dot {
+    s.parse().unwrap()
+}
+
+fn id(s: &str) -> MessageId {
+    s.parse().unwrap()
+}
+
+fn text(s: &str) -> Vec<Block> {
+    vec![Block::Text { text: s.into() }]
+}
+
+/// Everyone may talk to everyone, but for the pairs in it.
+#[derive(Default)]
+struct Apartness(Mutex<Vec<(Dot, Dot)>>);
+
+impl Apartness {
+    fn part(&self, a: &str, b: &str) {
+        self.0.lock().unwrap().push((dot(a), dot(b)));
+    }
+}
+
+impl Directory for Apartness {
+    fn apart<'a>(&'a self, there: &'a [Dot], new: &'a [Dot]) -> Apart<'a> {
+        Box::pin(async move {
+            let all: Vec<&Dot> = there.iter().chain(new).collect();
+            for (n, dot) in all.iter().enumerate() {
+                assert!(!all[..n].contains(dot), "{dot} is named twice");
+            }
+            let pairs = self.0.lock().unwrap();
+            Ok(pairs
+                .iter()
+                .find(|(a, b)| {
+                    all.contains(&a) && all.contains(&b) && (new.contains(a) || new.contains(b))
+                })
+                .cloned())
+        })
+    }
+}
+
+struct Home {
+    store: Arc<dyn Store>,
+    directory: Arc<Apartness>,
+    clock: Arc<AtomicU64>,
+    chat: Chat,
+}
+
+impl Home {
+    fn new() -> Home {
+        Home::over(Arc::new(Memory::default()))
+    }
+
+    fn over(store: Arc<dyn Store>) -> Home {
+        let directory = Arc::new(Apartness::default());
+        let clock = Arc::new(AtomicU64::new(1));
+        Home {
+            chat: chat(&store, &directory, &clock),
+            store,
+            directory,
+            clock,
+        }
+    }
+
+    /// Another server over the same store, as after a restart or beside it.
+    fn another(&self) -> Chat {
+        chat(&self.store, &self.directory, &self.clock)
+    }
+
+    async fn group(&self, by: &str, members: &[&str]) -> ConversationId {
+        self.chat
+            .group(&dot(by), group("g", members))
+            .await
+            .unwrap()
+            .id
+    }
+
+    async fn say(&self, to: &ConversationId, by: &str, name: &str) -> MessageView {
+        self.chat.say(&dot(by), say(to, name, name)).await.unwrap()
+    }
+
+    async fn get(&self, by: &str, conversation: &ConversationId) -> ConversationView {
+        let conversation = conversation.clone();
+        self.chat.get(&dot(by), Get { conversation }).await.unwrap()
+    }
+}
+
+fn chat(store: &Arc<dyn Store>, directory: &Arc<Apartness>, clock: &Arc<AtomicU64>) -> Chat {
+    let clock = clock.clone();
+    Chat::new(store.clone(), directory.clone(), move || {
+        clock.fetch_add(1, Ordering::SeqCst)
+    })
+}
+
+fn group(name: &str, members: &[&str]) -> Group {
+    Group {
+        id: id(name),
+        name: name.into(),
+        description: String::new(),
+        members: members.iter().map(|m| dot(m)).collect(),
+    }
+}
+
+fn say(to: &ConversationId, name: &str, words: &str) -> Say {
+    Say {
+        conversation: to.clone(),
+        id: id(name),
+        blocks: text(words),
+        reply_to: None,
+    }
+}
+
+fn edit(to: &ConversationId, name: &str, message: &str, words: &str) -> Edit {
+    Edit {
+        conversation: to.clone(),
+        id: id(name),
+        message: id(message),
+        blocks: text(words),
+    }
+}
+
+fn recall(to: &ConversationId, name: &str, message: &str) -> Recall {
+    Recall {
+        conversation: to.clone(),
+        id: id(name),
+        message: id(message),
+    }
+}
+
+fn messages(of: &ConversationId) -> Messages {
+    Messages {
+        conversation: of.clone(),
+        thread: None,
+        before: None,
+        after: None,
+        limit: None,
+    }
+}
+
+fn names(messages: &[MessageView]) -> Vec<&str> {
+    messages.iter().map(|m| m.id.as_str()).collect()
+}
+
+fn code<T: std::fmt::Debug>(answer: Result<T, Fault>) -> Code {
+    answer.unwrap_err().code
+}
+
+#[tokio::test]
+async fn the_memory_store_does_what_a_store_must() {
+    store::check(&Memory::default()).await;
+}
+
+#[tokio::test]
+async fn two_dots_have_one_direct_conversation() {
+    let home = Home::new();
+    let with = |s: &str| Direct { with: dot(s) };
+    let one = home.chat.direct(&dot("ana"), with("bo")).await.unwrap();
+    let same = home.chat.direct(&dot("bo"), with("ana")).await.unwrap();
+    assert_eq!(one, same);
+    assert_eq!(one.kind, Kind::Direct);
+    assert_eq!(one.members, [dot("ana"), dot("bo")]);
+
+    let said = home.say(&one.id, "ana", "hi").await;
+    assert_eq!((said.by, said.blocks), (dot("ana"), text("hi")));
+    assert_eq!(home.get("bo", &one.id).await.unread, 1);
+    assert_eq!(home.get("ana", &one.id).await.unread, 0);
+
+    let own = home.chat.direct(&dot("ana"), with("ana")).await.unwrap();
+    home.say(&own.id, "ana", "note").await;
+    assert_eq!(own.members, [dot("ana")]);
+}
+
+#[tokio::test]
+async fn a_retry_is_written_once_and_answers_as_things_are_now() {
+    let home = Home::new();
+    let (ana, bo) = (dot("ana"), dot("bo"));
+    let g = home.group("ana", &["bo"]).await;
+    assert_eq!(home.group("ana", &["bo", "bo", "bo"]).await, g);
+    assert_eq!(
+        code(home.chat.group(&ana, group("g", &["cy"])).await),
+        Code::Conflict
+    );
+
+    let first = home.chat.say(&ana, say(&g, "m", "hi")).await.unwrap();
+    assert_eq!(
+        home.chat.say(&ana, say(&g, "m", "hi")).await.unwrap(),
+        first
+    );
+    // The same id for other words, or by another.
+    assert_eq!(
+        code(home.chat.say(&ana, say(&g, "m", "ho")).await),
+        Code::Conflict
+    );
+    assert_eq!(
+        code(home.chat.say(&bo, say(&g, "m", "hi")).await),
+        Code::Conflict
+    );
+    let page = home.chat.messages(&bo, messages(&g)).await.unwrap();
+    assert_eq!(page.messages, [first]);
+
+    home.chat
+        .edit(&ana, edit(&g, "e", "m", "hey"))
+        .await
+        .unwrap();
+    home.chat.recall(&ana, recall(&g, "r", "m")).await.unwrap();
+    // Each of the three sent again, now that the message is recalled.
+    for again in [
+        home.chat.say(&ana, say(&g, "m", "hi")).await,
+        home.chat.edit(&ana, edit(&g, "e", "m", "hey")).await,
+        home.chat.recall(&ana, recall(&g, "r", "m")).await,
+    ] {
+        let message = again.unwrap();
+        assert!(message.recalled && message.blocks.is_empty());
+        assert_eq!(message.edits, 1);
+    }
+    // One new, on a message recalled, is refused.
+    assert_eq!(
+        code(home.chat.recall(&ana, recall(&g, "r2", "m")).await),
+        Code::Recalled
+    );
+}
+
+#[tokio::test]
+async fn an_edit_shows_the_new_words_in_the_old_place() {
+    let home = Home::new();
+    let g = home.group("ana", &["bo"]).await;
+    let said = home.say(&g, "ana", "m1").await;
+    home.say(&g, "bo", "m2").await;
+    let edited = home
+        .chat
+        .edit(&dot("ana"), edit(&g, "e", "m1", "better"))
+        .await
+        .unwrap();
+    assert_eq!(edited.blocks, text("better"));
+    assert_eq!((edited.at, edited.edits), (said.at, 1));
+    assert!(edited.edited_at.unwrap() > said.at);
+    let page = home.chat.messages(&dot("bo"), messages(&g)).await.unwrap();
+    assert_eq!(names(&page.messages), ["m1", "m2"]);
+    assert_eq!(page.messages[0], edited);
+}
+
+#[tokio::test]
+async fn to_anyone_outside_a_conversation_is_not_there() {
+    let home = Home::new();
+    let g = home.group("ana", &["bo"]).await;
+    home.say(&g, "ana", "m").await;
+    let nowhere = ConversationId::group(&dot("ana"), &id("never"));
+    let cy = dot("cy");
+    let mut told = Vec::new();
+    for at in [&g, &nowhere] {
+        let conversation = at.clone();
+        let read = Read {
+            conversation: at.clone(),
+            message: id("m"),
+        };
+        let add = Add {
+            conversation: at.clone(),
+            id: id("a"),
+            members: vec![cy.clone()],
+        };
+        told.push([
+            home.chat.get(&cy, Get { conversation }).await.unwrap_err(),
+            home.chat.messages(&cy, messages(at)).await.unwrap_err(),
+            // The id is taken in the one, and that must not show either.
+            home.chat.say(&cy, say(at, "m", "x")).await.unwrap_err(),
+            home.chat
+                .edit(&cy, edit(at, "e", "m", "x"))
+                .await
+                .unwrap_err(),
+            home.chat
+                .recall(&cy, recall(at, "r", "m"))
+                .await
+                .unwrap_err(),
+            home.chat.read(&cy, read).await.unwrap_err(),
+            home.chat.add(&cy, add).await.unwrap_err(),
+        ]);
+    }
+    assert_eq!(told[0], told[1], "word for word the same");
+    assert!(told[0].iter().all(|fault| fault.code == Code::NotFound));
+    let listed = home.chat.list(&cy, List::default()).await.unwrap();
+    assert!(listed.conversations.is_empty());
+}
+
+#[tokio::test]
+async fn those_kept_apart_are_in_no_conversation_together() {
+    let home = Home::new();
+    let (ana, kid) = (dot("ana"), dot("kid"));
+    home.directory.part("kid", "bot");
+    let with = Direct { with: dot("bot") };
+    assert_eq!(code(home.chat.direct(&kid, with).await), Code::Unreachable);
+    assert_eq!(
+        code(home.chat.group(&ana, group("x", &["kid", "bot"])).await),
+        Code::Unreachable
+    );
+    let g = home.group("ana", &["kid"]).await;
+    let add = |name: &str, who: &[&str]| Add {
+        conversation: g.clone(),
+        id: id(name),
+        members: who.iter().map(|m| dot(m)).collect(),
+    };
+    assert_eq!(
+        code(home.chat.add(&ana, add("a1", &["bot"])).await),
+        Code::Unreachable
+    );
+    assert_eq!(home.get("ana", &g).await.members.len(), 2);
+
+    // Parted later: what was said stays, a word more is refused, an edit
+    // included, and taking one's words back is not.
+    let d = home
+        .chat
+        .direct(&ana, Direct { with: dot("bo") })
+        .await
+        .unwrap()
+        .id;
+    home.say(&d, "ana", "m").await;
+    home.directory.part("ana", "bo");
+    assert_eq!(
+        code(home.chat.say(&ana, say(&d, "n", "x")).await),
+        Code::Unreachable
+    );
+    assert_eq!(
+        code(home.chat.edit(&ana, edit(&d, "e", "m", "x")).await),
+        Code::Unreachable
+    );
+    home.chat.say(&ana, say(&d, "m", "m")).await.unwrap();
+    home.chat.recall(&ana, recall(&d, "r", "m")).await.unwrap();
+}
+
+#[tokio::test]
+async fn adding_those_there_already_writes_nothing() {
+    let home = Home::new();
+    let g = home.group("ana", &["bo"]).await;
+    let before = home.store.changes(0, 9).await.unwrap();
+    let add = |name: &str, who: &[&str]| Add {
+        conversation: g.clone(),
+        id: id(name),
+        members: who.iter().map(|m| dot(m)).collect(),
+    };
+    home.chat
+        .add(&dot("ana"), add("a1", &["bo"]))
+        .await
+        .unwrap();
+    assert_eq!(home.store.changes(0, 9).await.unwrap(), before);
+    let view = home
+        .chat
+        .add(&dot("bo"), add("a2", &["cy", "bo", "cy"]))
+        .await
+        .unwrap();
+    assert_eq!(view.members, [dot("ana"), dot("bo"), dot("cy")]);
+    let listed = home.chat.list(&dot("cy"), List::default()).await.unwrap();
+    assert_eq!(listed.conversations.len(), 1);
+}
+
+#[tokio::test]
+async fn reading_goes_forward_and_is_known_after_a_restart() {
+    let home = Home::new();
+    let bo = dot("bo");
+    let g = home.group("ana", &["bo"]).await;
+    for name in ["m1", "m2", "m3"] {
+        home.say(&g, "ana", name).await;
+    }
+    let read = |name: &str| Read {
+        conversation: g.clone(),
+        message: id(name),
+    };
+    assert_eq!(home.chat.read(&bo, read("m2")).await.unwrap().unread, 1);
+    assert_eq!(home.chat.read(&bo, read("m1")).await.unwrap().unread, 1);
+    assert_eq!(home.chat.read(&bo, read("m2")).await.unwrap().unread, 1);
+    let again = home.another();
+    let conversation = g.clone();
+    let view = again.get(&bo, Get { conversation }).await.unwrap();
+    assert_eq!(view, home.get("bo", &g).await);
+    assert_eq!(view.unread, 1);
+}
+
+#[tokio::test]
+async fn conversations_come_last_active_first_a_page_at_a_time() {
+    let home = Home::new();
+    let ana = dot("ana");
+    let mut ids = Vec::new();
+    for name in ["g1", "g2", "g3", "g4", "g5"] {
+        ids.push(home.chat.group(&ana, group(name, &[])).await.unwrap().id);
+    }
+    home.say(&ids[1], "ana", "m").await;
+    let want = [1, 4, 3, 2, 0].map(|n: usize| ids[n].clone());
+    let mut seen = Vec::new();
+    let mut after = None;
+    loop {
+        let page = home
+            .chat
+            .list(
+                &ana,
+                List {
+                    after,
+                    limit: Some(2),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(page.conversations.len() <= 2);
+        seen.extend(page.conversations.into_iter().map(|c| c.id));
+        after = page.next;
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen, want);
+    let bad = List {
+        after: Some(Cursor("x".into())),
+        limit: None,
+    };
+    assert_eq!(code(home.chat.list(&ana, bad).await), Code::BadRequest);
+}
+
+#[tokio::test]
+async fn a_page_is_no_larger_than_an_answer_may_be_and_none_is_skipped() {
+    let home = Home::new();
+    let ana = dot("ana");
+    let g = home.group("ana", &[]).await;
+    let long = "x".repeat(140_000);
+    let all: Vec<String> = (0..10).map(|n| format!("m{n}")).collect();
+    for name in &all {
+        home.chat.say(&ana, say(&g, name, &long)).await.unwrap();
+    }
+    for onward in [false, true] {
+        let mut seen: Vec<String> = Vec::new();
+        let mut ask = messages(&g);
+        if onward {
+            ask.after = Some(Cursor("0".into()));
+        }
+        loop {
+            let page = home.chat.messages(&ana, ask.clone()).await.unwrap();
+            if page.messages.is_empty() {
+                assert_eq!(page.after, ask.after);
+                break;
+            }
+            assert_eq!(page.messages.len(), if seen.len() < 9 { 3 } else { 1 });
+            assert!(serde_json::to_vec(&page.messages).unwrap().len() <= MAX_ANSWER);
+            let got = names(&page.messages).into_iter().map(str::to_owned);
+            if onward {
+                seen.extend(got);
+                ask.after = page.after;
+            } else {
+                seen.splice(0..0, got);
+                ask.before = page.before;
+            }
+        }
+        assert_eq!(seen, all);
+    }
+
+    // The same for conversations, each shown with its last message.
+    for n in 0..5 {
+        let g = home
+            .chat
+            .group(&ana, group(&format!("h{n}"), &[]))
+            .await
+            .unwrap();
+        home.chat.say(&ana, say(&g.id, "m", &long)).await.unwrap();
+    }
+    let first = home.chat.list(&ana, List::default()).await.unwrap();
+    assert_eq!(first.conversations.len(), 3);
+    let after = first.next;
+    let rest = home
+        .chat
+        .list(&ana, List { after, limit: None })
+        .await
+        .unwrap();
+    assert_eq!((rest.conversations.len(), rest.next), (3, None));
+
+    let mut both = messages(&g);
+    both.before = Some(Cursor("1".into()));
+    both.after = both.before.clone();
+    assert_eq!(code(home.chat.messages(&ana, both).await), Code::BadRequest);
+}
+
+#[tokio::test]
+async fn a_page_has_so_many_messages() {
+    let home = Home::new();
+    let g = home.group("ana", &[]).await;
+    for n in 0..MAX_PAGE + 5 {
+        home.say(&g, "ana", &format!("m{n}")).await;
+    }
+    let count = async |limit| {
+        let mut ask = messages(&g);
+        ask.limit = limit;
+        let page = home.chat.messages(&dot("ana"), ask).await.unwrap();
+        page.messages.len()
+    };
+    assert_eq!(count(None).await, 50);
+    assert_eq!(count(Some(0)).await, 1);
+    assert_eq!(count(Some(u32::MAX)).await, MAX_PAGE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_servers_over_one_store_agree() {
+    let home = Home::new();
+    let g = home.group("ana", &["bo"]).await;
+    let other = home.another();
+    let (ana, bo) = (dot("ana"), dot("bo"));
+    for n in 0..20 {
+        let (one, two, twice) = (format!("a{n}"), format!("b{n}"), format!("t{n}"));
+        let (a, b, x, y) = tokio::join!(
+            home.chat.say(&ana, say(&g, &one, "x")),
+            other.say(&bo, say(&g, &two, "y")),
+            // One message sent to both, as by a client that lost an answer.
+            home.chat.say(&ana, say(&g, &twice, "z")),
+            other.say(&ana, say(&g, &twice, "z")),
+        );
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(x.unwrap(), y.unwrap());
+    }
+    let mut ask = messages(&g);
+    ask.limit = Some(100);
+    let one = home.chat.messages(&bo, ask.clone()).await.unwrap();
+    assert_eq!(one, other.messages(&bo, ask).await.unwrap());
+    assert_eq!(one.messages.len(), 60);
+}
+
+/// A store in which another writer gets there first, once.
+struct Overtaken {
+    inner: Memory,
+    first: Mutex<Option<(String, String, String)>>,
+}
+
+impl Store for Overtaken {
+    fn append<'a>(&'a self, log: &'a str, id: &'a str, body: &'a str) -> Answer<'a, u64> {
+        Box::pin(async move {
+            let first = self.first.lock().unwrap().take();
+            if let Some((log, id, body)) = first {
+                self.inner.append(&log, &id, &body).await?;
+            }
+            self.inner.append(log, id, body).await
+        })
+    }
+
+    fn read<'a>(&'a self, log: &'a str, after: u64, limit: usize) -> Answer<'a, Vec<Row>> {
+        self.inner.read(log, after, limit)
+    }
+
+    fn changes(&self, after: u64, limit: usize) -> Answer<'_, Vec<Change>> {
+        self.inner.changes(after, limit)
+    }
+}
+
+#[tokio::test]
+async fn an_edit_overtaken_by_a_recall_is_refused_and_stays_so() {
+    let store = Arc::new(Overtaken {
+        inner: Memory::default(),
+        first: Mutex::default(),
+    });
+    let home = Home::over(store.clone());
+    let ana = dot("ana");
+    let g = home.group("ana", &["bo"]).await;
+    home.say(&g, "ana", "m").await;
+    *store.first.lock().unwrap() = Some((
+        format!("talk/{g}"),
+        "r".into(),
+        r#"{"id":"r","by":"ana","at":9,"fact":{"fact":"recalled","message":"m"}}"#.into(),
+    ));
+    for _ in 0..2 {
+        assert_eq!(
+            code(home.chat.edit(&ana, edit(&g, "e", "m", "late")).await),
+            Code::Recalled
+        );
+    }
+    let after = home.another();
+    let page = after.messages(&dot("bo"), messages(&g)).await.unwrap();
+    assert!(page.messages[0].recalled);
+    assert_eq!(page.messages[0].edits, 0);
+}
+
+/// A store that writes, and then fails to say so.
+struct Mute {
+    inner: Memory,
+    mute: Mutex<bool>,
+}
+
+impl Store for Mute {
+    fn append<'a>(&'a self, log: &'a str, id: &'a str, body: &'a str) -> Answer<'a, u64> {
+        Box::pin(async move {
+            let number = self.inner.append(log, id, body).await?;
+            if std::mem::take(&mut *self.mute.lock().unwrap()) {
+                return Err(StoreError("no answer".into()));
+            }
+            Ok(number)
+        })
+    }
+
+    fn read<'a>(&'a self, log: &'a str, after: u64, limit: usize) -> Answer<'a, Vec<Row>> {
+        self.inner.read(log, after, limit)
+    }
+
+    fn changes(&self, after: u64, limit: usize) -> Answer<'_, Vec<Change>> {
+        self.inner.changes(after, limit)
+    }
+}
+
+#[tokio::test]
+async fn a_write_whose_answer_was_lost_is_written_once() {
+    let store = Arc::new(Mute {
+        inner: Memory::default(),
+        mute: Mutex::default(),
+    });
+    let home = Home::over(store.clone());
+    let ana = dot("ana");
+    let g = home.group("ana", &[]).await;
+    *store.mute.lock().unwrap() = true;
+    assert_eq!(
+        code(home.chat.say(&ana, say(&g, "m", "hi")).await),
+        Code::Storage
+    );
+    home.chat.say(&ana, say(&g, "m", "hi")).await.unwrap();
+    let page = home.chat.messages(&ana, messages(&g)).await.unwrap();
+    assert_eq!(names(&page.messages), ["m"]);
+}
