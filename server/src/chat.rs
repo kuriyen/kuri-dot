@@ -1,11 +1,15 @@
-//! Chat between the home's people, as the Kuri Link app `chat`.
+//! Chat between the home's people and its agents, as the Kuri Link app
+//! `chat`.
 //!
 //! **Who.** A person, from the app or its page, by the claims the gateway
 //! puts on their device's request: `person`, a `role` of `app` or `page`,
-//! and `household`. A claim that is missing or says anything else is
-//! refused. The claims say who asks; that they still live here is asked of
-//! the household itself, which may have changed since the gateway last
-//! heard. No name in a request's arguments is ever read as the caller.
+//! and `household`. Or an agent, by those it puts on an agent's: `agent`,
+//! `for` and the role `agent`. An agent talks as itself and never as the
+//! person whose it is. A claim that is missing or says anything else is
+//! refused. The claims say who asks; that they are still of the household,
+//! and an agent still that person's, is asked of the household itself,
+//! which may have changed since the gateway last heard. No name in a
+//! request's arguments is ever read as the caller.
 //!
 //! Every method is a member's, the ones that only show something included:
 //! a preview page runs changes nobody has agreed to yet, and may call what
@@ -64,10 +68,11 @@ pub const METHODS: [&str; 15] = [
 /// What [`PEOPLE`] answers with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct People {
+    /// The asker, a person or an agent.
     pub me: OnePerson,
-    /// The others in the household, by name.
+    /// The other people the asker may reach, by name.
     pub people: Vec<OnePerson>,
-    /// The agents the asker may reach, by name.
+    /// The other agents they may reach, by name.
     pub agents: Vec<OneAgent>,
 }
 
@@ -109,24 +114,40 @@ impl ChatService {
         }
     }
 
-    /// The person asking, if they are one who may.
+    /// The person or agent asking, if they are one who may.
     async fn who(&self, caller: &Caller) -> Result<Dot, Fault> {
         let refused = || {
             Fault::new(
                 Code::NotMember,
-                "chat is for the home's people, from the app or its page",
+                "chat is for the home's people, from the app or its page, and its agents",
             )
         };
-        let person = caller.person().ok_or_else(refused)?;
-        if !matches!(caller.role(), Some(Role::App | Role::Page)) || !in_household(&caller.claims) {
-            return Err(refused());
-        }
-        let dot: Dot = person.as_str().parse()?;
-        let name = dot.clone();
-        match household(&self.residents, move |h| kind(h, &name)).await {
-            // An agent has no device of a person's, whatever the claims say.
-            Ok(Some(Kind::Person { .. })) => Ok(dot),
-            Ok(_) => Err(refused()),
+        let (name, of) = match caller.agent() {
+            Some(agent) => (agent.name, Some(agent.acts_for)),
+            None => {
+                let device = matches!(caller.role(), Some(Role::App | Role::Page));
+                let person = caller.person().filter(|_| device);
+                let person = person.filter(|_| in_household(&caller.claims));
+                (person.ok_or_else(refused)?, None)
+            }
+        };
+        let dot: Dot = name.as_str().parse()?;
+        // Neither passes for the other, whatever name the claims hold.
+        let of_it = move |h: &Household| {
+            let Ok(name) = name.as_str().parse::<Name>() else {
+                return false;
+            };
+            match &of {
+                None => h.persons.contains_key(&name),
+                Some(of) => h
+                    .agents
+                    .get(&name)
+                    .is_some_and(|agent| agent.of.as_str() == of.as_str()),
+            }
+        };
+        match household(&self.residents, of_it).await {
+            Ok(true) => Ok(dot),
+            Ok(false) => Err(refused()),
             Err(e) => Err(Fault::new(Code::Storage, e.to_string())),
         }
     }
@@ -271,6 +292,7 @@ fn apart(household: &Household, there: &[Dot], new: &[Dot]) -> Option<(Dot, Dot)
     None
 }
 
+/// Whom `me` may reach: those [`apart`] would let them talk to.
 fn people(household: &Household, me: &Dot) -> Result<People, Fault> {
     let one = |name: &Name, display: &Option<Display>| {
         Ok::<_, Fault>(OnePerson {
@@ -278,27 +300,34 @@ fn people(household: &Household, me: &Dot) -> Result<People, Fault> {
             display: display.as_ref().map(|d| d.as_str().to_owned()),
         })
     };
-    let (mut mine, mut others, mut reaches) = (None, Vec::new(), false);
+    // They were when they were let in, and may have been removed since.
+    let gone = || Fault::new(Code::NotMember, "no longer of the household");
+    let mine = kind(household, me).ok_or_else(gone)?;
+    let (mut asker, mut people, mut agents) = (None, Vec::new(), Vec::new());
     for (name, member) in &household.persons {
         let person = one(name, &member.display)?;
+        let theirs = Kind::Person {
+            agents: member.agents,
+        };
         if person.dot == *me {
-            reaches = member.agents;
-            mine = Some(person);
-        } else {
-            others.push(person);
+            asker = Some(person);
+        } else if !kept_apart(mine, theirs) {
+            people.push(person);
         }
     }
-    let agents = household.agents.iter().filter(|_| reaches);
-    let agents = agents.map(|(name, agent)| {
+    for (name, agent) in &household.agents {
         let OnePerson { dot, display } = one(name, &agent.display)?;
-        let of = agent.of.as_str().parse()?;
-        Ok(OneAgent { dot, display, of })
-    });
+        if dot == *me {
+            asker = Some(OnePerson { dot, display });
+        } else if !kept_apart(mine, Kind::Agent) {
+            let of = agent.of.as_str().parse()?;
+            agents.push(OneAgent { dot, display, of });
+        }
+    }
     Ok(People {
-        // They were when they were let in, and may have been removed since.
-        me: mine.ok_or_else(|| Fault::new(Code::NotMember, "no longer of the household"))?,
-        people: others,
-        agents: agents.collect::<Result<_, Fault>>()?,
+        me: asker.ok_or_else(gone)?,
+        people,
+        agents,
     })
 }
 
@@ -389,6 +418,14 @@ mod tests {
             ("person", text(person)),
             ("role", text(role)),
             ("household", Value::Bool(true)),
+        ])
+    }
+
+    fn agent(name: &str, of: &str) -> Caller {
+        caller(vec![
+            ("agent", text(name)),
+            ("for", text(of)),
+            ("role", text("agent")),
         ])
     }
 
@@ -871,6 +908,90 @@ mod tests {
         };
         let more = home.ask(device("ana", "app"), SAY, &say).await;
         assert_eq!(code(more), Code::Unreachable);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_talks_as_itself() {
+        let home = Home::new();
+        let name = |s: &str| s.parse::<Name>().unwrap();
+        let dot = |s: &str| s.parse::<Dot>().unwrap();
+        for (agent, of) in [("helper", "ana"), ("other", "ana")] {
+            home.change(Change::AddAgent {
+                agent: name(agent),
+                of: name(of),
+            });
+        }
+        let helper = || agent("helper", "ana");
+        let none = Value::Map(vec![]);
+        let asked = home.chat.clone().call(helper(), PEOPLE.into(), none).await;
+        let seen: People = from_value(asked.unwrap()).unwrap();
+        // Not bo, whom nobody has let near agents.
+        let people: Vec<Dot> = seen.people.into_iter().map(|p| p.dot).collect();
+        let agents: Vec<Dot> = seen.agents.into_iter().map(|a| a.dot).collect();
+        assert_eq!(seen.me.dot, dot("helper"));
+        assert_eq!((people, agents), (vec![dot("ana")], vec![dot("other")]));
+        let bo = home.ask(helper(), DIRECT, &with("bo")).await;
+        assert_eq!(code(bo), Code::Unreachable);
+
+        let made = home.ask(helper(), DIRECT, &with("ana")).await;
+        let made: api::ConversationView = from_value(made.unwrap()).unwrap();
+        let mut stream = home.follow(helper(), None, ROOM).await.unwrap();
+        stream.ready().await;
+        home.say(&made.id, "m1").await;
+        assert_eq!(stream.hears().await.0, "m1");
+        let say = api::Say {
+            conversation: made.id.clone(),
+            id: "m2".parse().unwrap(),
+            blocks: vec![kuri_dot_chat::Block::MentionAll {}],
+            reply_to: Some("m1".parse().unwrap()),
+        };
+        let said = home.ask(helper(), SAY, &say).await.unwrap();
+        let said: api::MessageView = from_value(said).unwrap();
+        assert_eq!(said.by, dot("helper"));
+        let between = home.ask(helper(), DIRECT, &with("other")).await;
+        between.unwrap();
+        // What ana and bo say to one another is not its to read, though it
+        // is ana's.
+        let conversation = home.direct().await;
+        let get = home.ask(helper(), GET, &api::Get { conversation }).await;
+        assert_eq!(code(get), Code::NotFound);
+
+        // Only as the household has it, and as nothing else.
+        let list = api::List::default();
+        for refused in [
+            agent("helper", "bo"),
+            agent("nobody", "ana"),
+            agent("ana", "ana"),
+            agent("bo", "ana"),
+            caller(vec![("agent", text("helper")), ("role", text("agent"))]),
+            caller(vec![
+                ("agent", text("helper")),
+                ("for", text("ana")),
+                ("role", text("app")),
+            ]),
+            caller(vec![
+                ("agent", text("helper")),
+                ("for", text("ana")),
+                ("person", text("ana")),
+                ("household", Value::Bool(true)),
+                ("role", text("agent")),
+            ]),
+        ] {
+            let answer = home.ask(refused.clone(), LIST, &list).await;
+            assert_eq!(code(answer), Code::NotMember, "{refused:?}");
+        }
+        home.change(Change::RemoveAgent {
+            agent: name("helper"),
+        });
+        let answer = home.ask(helper(), LIST, &list).await;
+        assert_eq!(code(answer), Code::NotMember);
+        while let Some(event) = stream.next().await {
+            if let Event::End { fault } = event {
+                assert_eq!(Fault::parse(&fault).unwrap().code, Code::NotMember);
+                return;
+            }
+        }
+        panic!("the agent's stream did not end with it");
     }
 
     #[tokio::test]

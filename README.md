@@ -10,9 +10,8 @@ over [Kuri Link](https://github.com/kuriyen/kuri-link).
 > **Status:** the household is here, in `server/`: kept in an embedded
 > SQLite file behind an interface of its own, and served as the Kuri Link
 > app `dot`. Chat between the home's people is here too, served as the app
-> `chat`. An agent can be in the household and in a conversation, and cannot
-> speak there yet. Files are not here yet, nor is the Flutter package with
-> its pages in `app/`.
+> `chat`, and the home's agents talk there too. Files are not here yet, nor
+> is the Flutter package with its pages in `app/`.
 
 ## The household
 
@@ -89,10 +88,15 @@ the log.
 - Whoever writes picks the id of what they write, at random. Sent again
   under the same id, it is written once.
 
-Only the home's people may use it, from the app or its page: a request
-whose claims name a person, the role `app` or `page`, and the household,
-which must still have them. A preview page may call nothing here, not even
-what only reads.
+Only the home's people and agents may use it. A person does from the app or
+its page: a request whose claims name a person, the role `app` or `page`, and
+the household, which must still have them. A preview page may call nothing
+here, not even what only reads.
+
+An agent is a program paired with the gateway as one (`pair agent NAME
+--person WHO --app chat`), on any machine, and the household must have it as
+that person's. It talks as itself: it sees only the conversations it is in,
+and none of its person's.
 
 | Method | What it does |
 |---|---|

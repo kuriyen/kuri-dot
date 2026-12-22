@@ -130,6 +130,11 @@ async fn two_people_talk_and_it_is_kept() {
         let ana = pair(PairedAs::device(Role::App, person("ana"))).await;
         let bo = pair(PairedAs::device(Role::Page, person("bo"))).await;
         let preview = pair(PairedAs::device(Role::Preview, person("ana"))).await;
+        let helper = pair(PairedAs::Agent {
+            name: Person::new("helper").unwrap(),
+            acts_for: Person::new("ana").unwrap(),
+        })
+        .await;
 
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
@@ -140,15 +145,19 @@ async fn two_people_talk_and_it_is_kept() {
         )
         .unwrap();
         let mut program = start(&state);
-        for (after, name) in ["ana", "bo"].into_iter().enumerate() {
-            let write = WriteArgs {
-                after: after as u64,
-                change: Change::AddPerson {
-                    person: name.parse().unwrap(),
-                    minor: name == "bo",
-                    owner: name == "ana",
-                },
-            };
+        let person = |name: &str| Change::AddPerson {
+            person: name.parse().unwrap(),
+            minor: name == "bo",
+            owner: name == "ana",
+        };
+        let agent = Change::AddAgent {
+            agent: "helper".parse().unwrap(),
+            of: "ana".parse().unwrap(),
+        };
+        let changes = [person("ana"), person("bo"), agent];
+        for (after, change) in changes.into_iter().enumerate() {
+            let after = after as u64;
+            let write = WriteArgs { after, change };
             let _: service::Written = ask(
                 &setup,
                 &at,
@@ -230,6 +239,53 @@ async fn two_people_talk_and_it_is_kept() {
             panic!("bo does not hear of it");
         };
         assert_eq!(conversation.last, Some(more));
+
+        // ana's agent hears her and answers, as itself.
+        let mut hearing = follow(&helper, &at, None, &mut program).await.unwrap();
+        next(&mut hearing).await;
+        let with = Direct {
+            with: "helper".parse().unwrap(),
+        };
+        let asked: ConversationView = ask(&ana, &at, APP, DIRECT, &with, &mut program)
+            .await
+            .unwrap();
+        let say = |id: &str, words: &str, reply_to: Option<&str>| Say {
+            conversation: asked.id.clone(),
+            id: id.parse().unwrap(),
+            blocks: vec![Block::Text { text: words.into() }],
+            reply_to: reply_to.map(|m| m.parse().unwrap()),
+        };
+        let question = say("q", "明天下雨嗎", None);
+        let question: MessageView = ask(&ana, &at, APP, SAY, &question, &mut program)
+            .await
+            .unwrap();
+        let heard = loop {
+            match next(&mut hearing).await {
+                Some(Event::Conversation { conversation, .. }) => {
+                    if let Some(last) = conversation.last {
+                        break last;
+                    }
+                }
+                other => panic!("the agent does not hear of it: {other:?}"),
+            }
+        };
+        assert_eq!(heard, question);
+        let answer = say("a", "會，帶傘", Some("q"));
+        let answer: MessageView = ask(&helper, &at, APP, SAY, &answer, &mut program)
+            .await
+            .unwrap();
+        assert_eq!(answer.by.as_str(), "helper");
+        let messages = Messages {
+            conversation: asked.id.clone(),
+            ..messages
+        };
+        let read: MessagePage = ask(&ana, &at, APP, MESSAGES, &messages, &mut program)
+            .await
+            .unwrap();
+        assert_eq!(read.messages, [question, answer]);
+        let refused: Result<ConversationView, Fault> =
+            ask(&bo, &at, APP, DIRECT, &with, &mut program).await;
+        assert_eq!(refused.unwrap_err().code, Code::Unreachable);
     })
     .await
     .expect("within a minute");
