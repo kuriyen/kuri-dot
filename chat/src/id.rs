@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::fault::{Code, Fault};
 
+use kuri_dot_log::digest;
 pub use kuri_dot_log::{BadId, Dot};
 
 /// What a writer named its message, or any other entry it wrote. Replies,
@@ -39,7 +40,7 @@ impl ConversationId {
         let (first, second) = if a <= b { (a, b) } else { (b, a) };
         ConversationId(format!(
             "{DIRECT}{}",
-            digest([first.as_str(), second.as_str()])
+            digest(&[first.as_str(), second.as_str()])
         ))
     }
 
@@ -49,24 +50,13 @@ impl ConversationId {
     pub fn group(by: &Dot, request: &MessageId) -> ConversationId {
         ConversationId(format!(
             "{GROUP}{}",
-            digest([by.as_str(), request.as_str()])
+            digest(&[by.as_str(), request.as_str()])
         ))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
     }
-}
-
-/// 128 bits of SHA-256 over both parts, in hex. Each part's length goes
-/// first, so moving a byte from one part to the other changes the digest.
-fn digest(parts: [&str; 2]) -> String {
-    let mut hash = Sha256::new();
-    for part in parts {
-        hash.update((part.len() as u64).to_be_bytes());
-        hash.update(part);
-    }
-    hex(&hash.finalize()[..16])
 }
 
 fn hex(bytes: &[u8]) -> String {

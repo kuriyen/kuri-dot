@@ -39,7 +39,7 @@ pub struct Calendar {
     owner: Dot,
     everyone: Option<Level>,
     shared: BTreeMap<Dot, Level>,
-    dropped: bool,
+    deleted: bool,
     events: BTreeMap<Id, Kept>,
     /// Every entry of the log by its writer's name for it.
     written: HashMap<Id, Written>,
@@ -98,12 +98,35 @@ pub struct Time<'a> {
     pub span: Span,
 }
 
+/// Those an entry is about, before it or after.
+#[derive(Debug, Default)]
+pub(crate) struct About {
+    /// Who is invited to the events it names.
+    pub invited: BTreeSet<(Id, Dot)>,
+    /// Who has the calendar, being its owner or one it is shared with.
+    pub has: BTreeSet<Dot>,
+    /// Whether everyone may read it.
+    pub open: bool,
+}
+
 /// How much of an event someone sees.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Sight {
-    All,
     /// When it is, and not what.
     Busy,
+    All,
+}
+
+impl Level {
+    /// How much of what is on a calendar one sees with it.
+    pub fn sight(self, what: &What) -> Option<Sight> {
+        match self {
+            Level::Write | Level::Manage => Some(Sight::All),
+            Level::Read if !what.private => Some(Sight::All),
+            _ if what.free => None,
+            _ => Some(Sight::Busy),
+        }
+    }
 }
 
 fn no<T>(code: Code, detail: impl Into<String>) -> Result<T, Fault> {
@@ -111,32 +134,38 @@ fn no<T>(code: Code, detail: impl Into<String>) -> Result<T, Fault> {
 }
 
 impl Calendar {
+    /// `dot`'s own calendar, before it is written of.
+    pub(crate) fn own(dot: Dot) -> Calendar {
+        Calendar {
+            name: None,
+            owner: dot,
+            everyone: Some(Level::Busy),
+            shared: BTreeMap::new(),
+            deleted: false,
+            events: BTreeMap::new(),
+            written: HashMap::new(),
+            newest: 0,
+        }
+    }
+
     /// The calendar that `first`, written as `number`, begins.
     pub fn begin(number: u64, first: &Entry) -> Result<Calendar, Fault> {
-        let (name, everyone) = match &first.fact {
-            Fact::Own {} => (None, Some(Level::Busy)),
+        let mut calendar = Calendar::own(first.by.clone());
+        match &first.fact {
+            Fact::Own {} => {}
             Fact::Made { name } => {
                 check_name(name)?;
-                (Some(name.clone()), None)
+                calendar.name = Some(name.clone());
+                calendar.everyone = None;
             }
             _ => return no(Code::NotFound, "the calendar has not begun"),
-        };
-        Ok(Calendar {
-            name,
-            owner: first.by.clone(),
-            everyone,
-            shared: BTreeMap::new(),
-            dropped: false,
-            events: BTreeMap::new(),
-            written: HashMap::from([(
-                first.id.clone(),
-                Written {
-                    number,
-                    refused: None,
-                },
-            )]),
-            newest: number,
-        })
+        }
+        let refused = None;
+        calendar
+            .written
+            .insert(first.id.clone(), Written { number, refused });
+        calendar.newest = number;
+        Ok(calendar)
     }
 
     /// Whether `entry` would be allowed now. An entry is checked before it
@@ -146,7 +175,7 @@ impl Calendar {
     /// knows, and asks first.
     pub fn check(&self, entry: &Entry) -> Result<(), Fault> {
         let by = &entry.by;
-        if self.dropped {
+        if self.deleted {
             return no(Code::NotFound, "no such calendar");
         }
         match &entry.fact {
@@ -160,13 +189,13 @@ impl Calendar {
                 }
                 check_name(name)
             }
-            Fact::Dropped {} => {
+            Fact::Deleted {} => {
                 self.may(by, Level::Manage)?;
                 if self.name.is_none() {
                     return no(Code::BadRequest, "a dot's own calendar stays");
                 }
                 if *by != self.owner {
-                    return no(Code::NotAllowed, "only its owner drops a calendar");
+                    return no(Code::NotAllowed, "only its owner deletes a calendar");
                 }
                 Ok(())
             }
@@ -223,7 +252,8 @@ impl Calendar {
                 if *on == kept.event.what.when.first() {
                     return no(Code::BadRequest, "it is its first time: change all of it");
                 }
-                self.new_event(&entry.id, now)
+                now.as_ref()
+                    .map_or(Ok(()), |now| self.new_event(&entry.id, now))
             }
             Fact::Cancelled { event, seen } => self.changes(by, event, seen).map(|_| ()),
             Fact::Answered {
@@ -269,10 +299,12 @@ impl Calendar {
         Ok(kept)
     }
 
-    /// The event, if `dot` sees that it is there.
+    /// The event, if `dot` sees what it is. That something is there is not
+    /// said to who sees only when: it has no name for them.
     fn event(&self, dot: &Dot, id: &Id) -> Result<&Kept, Fault> {
         let kept = self.events.get(id);
-        kept.filter(|kept| self.sight(dot, true, kept, &kept.event.what).is_some())
+        let seen = |kept: &&Kept| self.sight(dot, true, kept, &kept.event.what);
+        kept.filter(|kept| seen(kept) == Some(Sight::All))
             .ok_or_else(|| Fault::new(Code::NotFound, "no such event"))
     }
 
@@ -310,8 +342,8 @@ impl Calendar {
                 unreachable!("refused by check: a calendar begins once")
             }
             Fact::Named { name } => self.name = Some(name.clone()),
-            Fact::Dropped {} => {
-                self.dropped = true;
+            Fact::Deleted {} => {
+                self.deleted = true;
                 self.events.clear();
             }
             Fact::Shared { with, level } => match (with, level) {
@@ -338,7 +370,9 @@ impl Calendar {
                 let kept = self.events.get_mut(event).expect("checked");
                 kept.version = entry.id.clone();
                 kept.end_before(*on);
-                self.add(number, entry, now);
+                if let Some(now) = now {
+                    self.add(number, entry, now);
+                }
             }
             Fact::Cancelled { event, .. } => {
                 self.events.remove(event);
@@ -382,8 +416,8 @@ impl Calendar {
         &self.owner
     }
 
-    pub fn dropped(&self) -> bool {
-        self.dropped
+    pub fn deleted(&self) -> bool {
+        self.deleted
     }
 
     /// What everyone the owner can reach may do.
@@ -407,16 +441,88 @@ impl Calendar {
     }
 
     /// What `dot` may do with the calendar, being someone the owner can
-    /// reach or not.
+    /// reach or not. One they no longer can has lost what was shared with
+    /// them, until they can again.
     pub fn level(&self, dot: &Dot, reached: bool) -> Option<Level> {
-        if self.dropped {
+        if self.deleted {
             return None;
         }
         if *dot == self.owner {
             return Some(Level::Manage);
         }
-        let everyone = self.everyone.filter(|_| reached);
-        self.shared.get(dot).copied().max(everyone)
+        let shared = self.shared.get(dot).copied().max(self.everyone);
+        shared.filter(|_| reached)
+    }
+
+    pub(crate) fn about(&self, id: &Id, fact: &Fact) -> About {
+        let mut about = About::default();
+        let invited = |kept: &Kept| -> Vec<(Id, Dot)> {
+            let guests = kept.event.guests.iter();
+            guests.map(|dot| (kept.id.clone(), dot.clone())).collect()
+        };
+        match fact {
+            Fact::Added { .. } => {
+                about
+                    .invited
+                    .extend(self.events.get(id).into_iter().flat_map(invited));
+            }
+            Fact::Changed { event, .. }
+            | Fact::Once { event, .. }
+            | Fact::Split { event, .. }
+            | Fact::Cancelled { event, .. }
+            | Fact::Answered { event, .. } => {
+                let named = [event, id].into_iter().filter_map(|id| self.events.get(id));
+                about.invited.extend(named.flat_map(invited));
+            }
+            Fact::Deleted {} => about.invited.extend(self.events.values().flat_map(invited)),
+            _ => {}
+        }
+        if !fact.is_of_events() && !self.deleted {
+            about.has.insert(self.owner.clone());
+            about.has.extend(self.shared.keys().cloned());
+            about.open = self.everyone >= Some(Level::Read);
+        }
+        about
+    }
+
+    /// Whom `fact` brings in, and those they come to be with: the host says
+    /// whether they may.
+    pub(crate) fn joining(&self, fact: &Fact) -> (Vec<Dot>, Vec<Dot>) {
+        let owner = std::slice::from_ref(&self.owner);
+        let guests = |id| {
+            self.events
+                .get(id)
+                .map_or(&[][..], |k: &Kept| &k.event.guests)
+        };
+        let (there, new): (&[Dot], &[Dot]) = match fact {
+            Fact::Added { event } => (&[], &event.guests),
+            Fact::Changed { event, now, .. } => (guests(event), &now.guests),
+            Fact::Split {
+                event,
+                now: Some(now),
+                ..
+            } => (guests(event), &now.guests),
+            Fact::Shared {
+                with: With::Dot { dot },
+                level: Some(_),
+            } if !self.shared.contains_key(dot) => (&[], std::slice::from_ref(dot)),
+            _ => (&[], &[]),
+        };
+        let stay = there
+            .iter()
+            .filter(|dot| new.contains(dot) && **dot != self.owner);
+        let mut with = owner.to_vec();
+        with.extend(stay.cloned());
+        let new = new
+            .iter()
+            .filter(|dot| !with.contains(dot))
+            .cloned()
+            .collect();
+        (with, new)
+    }
+
+    pub(crate) fn event_named(&self, id: &Id) -> Option<&Kept> {
+        self.events.get(id)
     }
 
     /// Every event there is, whoever may see it.
@@ -427,15 +533,10 @@ impl Calendar {
     /// How much `dot` sees of the event, or of one time of it that is
     /// `what`; none if not even that it is there.
     pub fn sight(&self, dot: &Dot, reached: bool, kept: &Kept, what: &What) -> Option<Sight> {
-        let level = self.level(dot, reached);
-        if level >= Some(Level::Write) || kept.event.guests.contains(dot) {
+        if reached && kept.event.guests.contains(dot) {
             return Some(Sight::All);
         }
-        match level? {
-            Level::Read if !what.private => Some(Sight::All),
-            _ if what.free => None,
-            _ => Some(Sight::Busy),
-        }
+        self.level(dot, reached)?.sight(what)
     }
 }
 
@@ -539,6 +640,22 @@ impl Kept {
         }
     }
 
+    /// What it is at its time that was to begin on that date; none if it has
+    /// no such time.
+    pub fn at(&self, on: Date) -> Option<What> {
+        if let Some(once) = self.once.get(&on) {
+            return once.what.clone();
+        }
+        let Event { what, repeat, .. } = &self.event;
+        if !what.when.has(repeat.as_ref(), on) {
+            return None;
+        }
+        Some(What {
+            when: what.when.on(on)?,
+            ..what.clone()
+        })
+    }
+
     /// Its times that are on those days, in no order.
     pub fn times<'a>(&'a self, days: &Days) -> Vec<Time<'a>> {
         let what = &self.event.what;
@@ -556,12 +673,12 @@ impl Kept {
         // One that was moved may come from days that were not asked for.
         for (on, once) in &self.once {
             if let Some(what) = &once.what
-                && what.when.is_on(days)
+                && let Some(span) = what.when.clone().span(*on, days)
             {
                 times.push(Time {
                     event: self,
                     what,
-                    span: what.when.clone().span(*on, days),
+                    span,
                 });
             }
         }

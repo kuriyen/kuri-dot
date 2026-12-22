@@ -176,7 +176,7 @@ impl Log {
     fn on(&self, first: i8, last: i8) -> Vec<String> {
         let days = days(first, last);
         let mut times: Vec<_> = self.folded.events().flat_map(|e| e.times(&days)).collect();
-        times.sort_by_key(|time| time.span.instants);
+        times.sort_by_key(|time| time.span.start);
         let said = |t: &kuri_dot_calendar::Time| {
             let When::Timed { start, .. } = &t.span.when else {
                 panic!("a whole day")
@@ -321,7 +321,7 @@ fn from_one_time_on_it_is_another() {
         event: id("e"),
         seen: id("o2"),
         on,
-        now: now.clone(),
+        now: Some(now.clone()),
     };
     assert_eq!(
         log.refused("no", "ana", split(june(1), &now)),
@@ -499,7 +499,7 @@ fn each_does_what_is_shared_with_them() {
             Fact::Named {
                 name: "House".into(),
             },
-            Fact::Dropped {},
+            Fact::Deleted {},
         ]
     };
     let ask = |log: &Log, by: &str| {
@@ -513,7 +513,7 @@ fn each_does_what_is_shared_with_them() {
     assert_eq!(ask(&log, "manages"), [None, None, None, no]);
     assert_eq!(ask(&log, "writes"), [None, None, no, no]);
     assert_eq!(ask(&log, "reads"), [no, no, no, no]);
-    assert_eq!(ask(&log, "busy"), [no, no, no, no]);
+    assert_eq!(ask(&log, "busy"), [no, none, no, no]);
     assert_eq!(ask(&log, "guest"), [none, no, none, none]);
     assert_eq!(ask(&log, "dan"), [none, none, none, none]);
     // Taken back, it is as it was before.
@@ -535,12 +535,12 @@ fn each_does_what_is_shared_with_them() {
 }
 
 #[test]
-fn a_calendar_that_is_dropped_is_not_found() {
+fn a_calendar_that_is_deleted_is_not_found() {
     let mut log = Log::made();
     log.share("bo", Some(Level::Manage));
     log.add("e", once("lunch", &["cy"]));
-    log.ok("drop", "ana", Fact::Dropped {});
-    assert!(log.folded.dropped() && log.folded.events().next().is_none());
+    log.ok("delete", "ana", Fact::Deleted {});
+    assert!(log.folded.deleted() && log.folded.events().next().is_none());
     assert_eq!(log.folded.level(&dot("ana"), true), None);
     let added = Fact::Added {
         event: once("tea", &[]),
@@ -548,7 +548,7 @@ fn a_calendar_that_is_dropped_is_not_found() {
     assert_eq!(log.refused("e2", "ana", added), Code::NotFound);
     // One's own stays, and has no name.
     let mut own = Log::own();
-    assert_eq!(own.refused("d", "ana", Fact::Dropped {}), Code::BadRequest);
+    assert_eq!(own.refused("d", "ana", Fact::Deleted {}), Code::BadRequest);
     let named = Fact::Named {
         name: "Mine".into(),
     };
@@ -612,7 +612,7 @@ fn what_breaks_a_rule_is_refused() {
         Calendar::begin(1, &first).unwrap_err().code,
         Code::BadContent
     );
-    let first = entry("begin", "ana", 1, Fact::Dropped {});
+    let first = entry("begin", "ana", 1, Fact::Deleted {});
     assert_eq!(Calendar::begin(1, &first).unwrap_err().code, Code::NotFound);
 }
 
@@ -661,7 +661,7 @@ fn newer_rules_of_a_zone_change_the_instants_and_not_the_log() {
     let starts = |zones: &Zones| -> Vec<String> {
         let days = Days::new(zones, june(1), june(2), "Asia/Shanghai").unwrap();
         let times = log.event("e").times(&days);
-        let start = |t: &kuri_dot_calendar::Time| t.span.instants.unwrap().0.to_string();
+        let start = |t: &kuri_dot_calendar::Time| t.span.start.to_string();
         times.iter().map(start).collect()
     };
     assert_eq!(
@@ -677,16 +677,14 @@ fn newer_rules_of_a_zone_change_the_instants_and_not_the_log() {
         let fact = serde_json::to_string(&entry.fact).unwrap();
         assert!(!fact.contains('Z') && !fact.contains("+08"), "{fact}");
     }
-    // Where the zone is not known at all, the event is there without them,
-    // and the rest of the calendar as it is.
-    std::fs::rename(
-        dir.path().join("Asia/Shanghai"),
-        dir.path().join("Asia/Tokyo"),
-    )
-    .unwrap();
+    // Where the zone is not known at all, the event is taken to be where
+    // whoever looks is, and is said to be; the rest is as it was.
+    let (known, unknown) = ("Asia/Tokyo", "Asia/Shanghai");
+    std::fs::rename(dir.path().join(unknown), dir.path().join(known)).unwrap();
     let without = Zones::new(TimeZoneDatabase::from_dir(dir.path()).unwrap());
-    let days = Days::new(&without, june(1), june(2), "Asia/Tokyo").unwrap();
+    let days = Days::new(&without, june(1), june(2), known).unwrap();
     let times = log.event("e").times(&days);
-    assert_eq!(times.len(), 2);
-    assert!(times.iter().all(|t| t.span.instants.is_none()));
+    let starts: Vec<String> = times.iter().map(|t| t.span.start.to_string()).collect();
+    assert_eq!(starts, ["2027-06-01T00:00:00Z", "2027-06-02T09:00:00Z"]);
+    assert!(times.iter().all(|t| t.span.guess));
 }

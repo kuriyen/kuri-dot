@@ -73,7 +73,7 @@ pub enum Fact {
     /// The calendar is called this.
     Named { name: String },
     /// The calendar is gone, with all that is on it.
-    Dropped {},
+    Deleted {},
     /// What `with` may do with the calendar; nothing if no level is said.
     Shared {
         with: With,
@@ -94,13 +94,14 @@ pub enum Fact {
         now: Option<What>,
     },
     /// An event that repeats ends before the time `on`, and from there on is
-    /// another, `now`. What was changed on its own and answered stays with
-    /// the first.
+    /// another, `now`, if that is given. What was changed on its own and
+    /// answered stays with the first.
     Split {
         event: Id,
         seen: Id,
         on: Date,
-        now: Event,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        now: Option<Event>,
     },
     /// The event is not to be.
     Cancelled { event: Id, seen: Id },
@@ -113,6 +114,35 @@ pub enum Fact {
         on: Option<Date>,
         answer: Reply,
     },
+}
+
+impl Fact {
+    /// Whether it is about what is on a calendar, and not the calendar.
+    pub(crate) fn is_of_events(&self) -> bool {
+        match self {
+            Fact::Own {}
+            | Fact::Made { .. }
+            | Fact::Named { .. }
+            | Fact::Deleted {}
+            | Fact::Shared { .. } => false,
+            Fact::Added { .. }
+            | Fact::Changed { .. }
+            | Fact::Once { .. }
+            | Fact::Split { .. }
+            | Fact::Cancelled { .. }
+            | Fact::Answered { .. } => true,
+        }
+    }
+
+    /// The time it sets, if it sets one.
+    pub(crate) fn when(&self) -> Option<&When> {
+        match self {
+            Fact::Added { event } | Fact::Changed { now: event, .. } => Some(&event.what.when),
+            Fact::Split { now, .. } => now.as_ref().map(|event| &event.what.when),
+            Fact::Once { now, .. } => now.as_ref().map(|what| &what.when),
+            _ => None,
+        }
+    }
 }
 
 /// Whom a calendar is shared with.

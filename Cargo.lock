@@ -1671,6 +1671,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -1690,6 +1691,7 @@ version = "0.0.0"
 dependencies = [
  "getrandom 0.4.4",
  "serde",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
 ]

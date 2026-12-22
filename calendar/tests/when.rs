@@ -38,8 +38,7 @@ fn on(spans: &[Span]) -> Vec<String> {
 }
 
 fn utc(span: &Span) -> (String, String) {
-    let (start, end) = span.instants.unwrap();
-    (start.to_string(), end.to_string())
+    (span.start.to_string(), span.end.to_string())
 }
 
 /// Whether an event first on `first` is on `day`, as one would say it.
@@ -241,7 +240,11 @@ fn an_hour_that_is_skipped_or_there_twice() {
 fn days_are_those_of_who_looks() {
     // Nine in the evening in New York is the next morning in Shanghai.
     let when = timed("2027-06-01T21:00", "2027-06-01T22:00", "America/New_York");
-    let is_on = |on: Date, zone: &str| when.is_on(&Days::new(&zones(), on, on, zone).unwrap());
+    let is_on = |on: Date, zone: &str| {
+        !when
+            .times(None, &Days::new(&zones(), on, on, zone).unwrap())
+            .is_empty()
+    };
     assert!(is_on(date(2027, 6, 1), "America/New_York"));
     assert!(!is_on(date(2027, 6, 1), "Asia/Shanghai"));
     assert!(is_on(date(2027, 6, 2), "Asia/Shanghai"));
@@ -261,14 +264,18 @@ fn days_are_those_of_who_looks() {
     for zone in ["Pacific/Kiritimati", "Pacific/Pago_Pago"] {
         let its = Days::new(&zones(), date(2027, 6, 1), date(2027, 6, 1), zone).unwrap();
         let next = Days::new(&zones(), date(2027, 6, 2), date(2027, 6, 2), zone).unwrap();
-        assert!(birthday.is_on(&its) && !birthday.is_on(&next));
+        assert!(!birthday.times(None, &its).is_empty() && birthday.times(None, &next).is_empty());
     }
 }
 
 #[test]
 fn what_ends_as_a_day_begins_is_not_on_it() {
     let when = timed("2027-06-01T22:00", "2027-06-02T00:00", "UTC");
-    let on = |on: Date| when.is_on(&Days::new(&zones(), on, on, "UTC").unwrap());
+    let on = |on: Date| {
+        !when
+            .times(None, &Days::new(&zones(), on, on, "UTC").unwrap())
+            .is_empty()
+    };
     assert!(on(date(2027, 6, 1)) && !on(date(2027, 6, 2)));
 }
 
