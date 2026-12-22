@@ -1,0 +1,17 @@
+[package]
+name = "kuri-dot-calendar"
+version = "0.0.0"
+description = "Calendars of dots: when things are, how they repeat, and who may see them, for any host that can say who is asking."
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# The time zones are built in, so that every host works out the same times.
+jiff = { version = "1.1.1", default-features = false, features = ["std", "serde", "tzdb-bundle-always"] }
+serde = { version = "1.0.230", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1.0.157"
