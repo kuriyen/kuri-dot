@@ -1,9 +1,11 @@
 //! `kuri-dot STATE`: serves the household kept in STATE as the Kuri Link app
-//! `dot`, registered with the home's gateway as a back end.
+//! `dot`, and chat between its people as `chat`, registered with the home's
+//! gateway as a back end.
 //!
 //! STATE is a folder kuri-dot keeps everything in, and the command line
 //! names nothing else, no host included:
 //! - `household.sqlite`, the household's log;
+//! - `chat.sqlite`, chat's logs;
 //! - `backend.key`, kuri-dot's own key, made at the first start;
 //! - `gateway.ticket`, a back-end ticket from the gateway, left there once
 //!   by whoever installs kuri-dot. kuri-dot pairs with it and removes it;
@@ -11,7 +13,10 @@
 //!   moves.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use kuri_dot::chat::{self, ChatService};
+use kuri_dot::logs::Logs;
 use kuri_dot::service::{APP, Dot};
 use kuri_dot::store::Sqlite;
 use kuri_link::{Node, PeerAddr, Registration, Relays, Ticket};
@@ -33,6 +38,8 @@ async fn run() -> Result<(), String> {
     private_dir(&state).map_err(|e| format!("{}: {e}", state.display()))?;
     let log = Sqlite::open(&state.join("household.sqlite")).map_err(|f| f.to_string())?;
     let dot = Dot::new(Box::new(log)).map_err(|f| f.to_string())?;
+    let logs = Logs::open(&state.join("chat.sqlite")).map_err(|e| e.to_string())?;
+    let chats = ChatService::new(Arc::new(logs), dot.residents());
 
     let key_path = state.join("backend.key");
     let gateway_file = state.join("gateway");
@@ -43,6 +50,7 @@ async fn run() -> Result<(), String> {
         .secret_key(key)
         .relays(Relays::None)
         .serve(APP, dot)
+        .serve(chat::APP, chats)
         .behind_gateway(gateway.addr().clone())
         .bind()
         .await
@@ -69,7 +77,8 @@ async fn run() -> Result<(), String> {
         }
     };
     eprintln!(
-        "serving {APP} as {} through the gateway {}",
+        "serving {APP} and {} as {} through the gateway {}",
+        chat::APP,
         node.id().fmt_short(),
         gateway.id.fmt_short(),
     );

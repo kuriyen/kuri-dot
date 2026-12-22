@@ -2,43 +2,17 @@
 //! in its state once, keeps the gateway's address, and refuses the household
 //! to every device the gateway forwards, a person's included.
 
-use std::net::{Ipv4Addr, SocketAddr};
-use std::process::{Child, Command, Stdio};
+mod common;
+
 use std::time::Duration;
+
+use common::{MINUTE, Running, loopback, start};
 
 use kuri_dot::fault::{Code, Fault};
 use kuri_dot::service::{APP, STATE};
 use kuri_link::{
     CallError, Gateway, Node, Pairing, PeerAddr, PeerSet, Person, Relays, Scope, Value,
 };
-
-const MINUTE: Duration = Duration::from_secs(60);
-
-fn loopback() -> SocketAddr {
-    SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
-}
-
-/// Kills the program when the test ends, passed or not.
-struct Running(Child);
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn start(state: &std::path::Path) -> Running {
-    Running(
-        Command::new(env!("CARGO_BIN_EXE_kuri-dot"))
-            .arg(state)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("kuri-dot starts"),
-    )
-}
 
 /// kuri-dot's answer to `ana` asking for the household, once kuri-dot is
 /// the one answering.

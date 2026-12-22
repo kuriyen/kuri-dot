@@ -1,7 +1,7 @@
 [package]
 name = "kuri-dot"
 version = "0.0.0"
-description = "kuri-dot's service: a home's accounts, starting with its household, served as the Kuri Link app `dot`."
+description = "kuri-dot's service: a home's accounts, starting with its household, served as the Kuri Link app `dot`, and chat between them, as `chat`."
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 ciborium = "0.2.2"
+kuri-dot-chat = { path = "../chat" }
 kuri-link = { git = "https://github.com/kuriyen/kuri-link", tag = "v0.7.0" }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }

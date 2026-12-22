@@ -1,8 +1,11 @@
 //! kuri-dot's service: a home's accounts, starting with its household
 //! (`household`), kept in a numbered log (`store`) and served as the Kuri
-//! Link app `dot` (`service`).
+//! Link app `dot` (`service`); and chat between its people, kept in logs of
+//! its own (`logs`) and served as the app `chat` (`chat`).
 
+pub mod chat;
 pub mod fault;
 pub mod household;
+pub mod logs;
 pub mod service;
 pub mod store;

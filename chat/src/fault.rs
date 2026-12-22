@@ -5,6 +5,9 @@ use std::fmt;
 /// Why chat refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Code {
+    /// The asker may not use chat at all. Said by the host, which alone
+    /// knows who asks.
+    NotMember,
     /// An id breaks its rule.
     BadId,
     /// A message's blocks, or a group's name or description, break a rule.
@@ -35,7 +38,8 @@ pub enum Code {
 }
 
 /// Every code, for tests and documentation.
-pub const CODES: [Code; 12] = [
+pub const CODES: [Code; 13] = [
+    Code::NotMember,
     Code::BadId,
     Code::BadContent,
     Code::NotFound,
@@ -54,6 +58,7 @@ impl Code {
     /// The code as it appears on the wire.
     pub fn as_str(self) -> &'static str {
         match self {
+            Code::NotMember => "not_member",
             Code::BadId => "bad_id",
             Code::BadContent => "bad_content",
             Code::NotFound => "not_found",

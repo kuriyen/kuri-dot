@@ -26,7 +26,7 @@ use kuri_link::{AppError, BoxFuture, Caller, Service, Value, to_value};
 use serde::{Deserialize, Serialize};
 
 use crate::fault::{Code, Fault};
-use crate::household::{Change, Household};
+use crate::household::{Change, Household, Name};
 use crate::store::{Entry, Log, entry};
 
 /// The Kuri Link application kuri-dot serves.
@@ -87,8 +87,30 @@ pub struct Dot {
     /// The log and the household folded up to its newest number, changed
     /// together under one lock: a write checks the change against the
     /// household, appends it, and only then makes it.
-    kept: Mutex<Kept>,
+    kept: Arc<Mutex<Kept>>,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
+}
+
+/// Who lives in the home, asked of the household as it is at that moment,
+/// by the other services of this program.
+#[derive(Clone)]
+pub struct Residents(Arc<Mutex<Kept>>);
+
+impl std::fmt::Debug for Residents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Residents").finish_non_exhaustive()
+    }
+}
+
+impl Residents {
+    /// Whether the household has a person called `name` now. Waits while a
+    /// change to the household is written.
+    pub fn has(&self, name: &str) -> bool {
+        name.parse::<Name>().is_ok_and(|name| {
+            let kept = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            kept.household.persons.contains_key(&name)
+        })
+    }
 }
 
 struct Kept {
@@ -146,11 +168,11 @@ impl Dot {
             ));
         }
         Ok(Dot {
-            kept: Mutex::new(Kept {
+            kept: Arc::new(Mutex::new(Kept {
                 log,
                 newest,
                 household,
-            }),
+            })),
             clock: Box::new(now),
         })
     }
@@ -159,6 +181,11 @@ impl Dot {
     pub fn with_clock(mut self, clock: impl Fn() -> u64 + Send + Sync + 'static) -> Dot {
         self.clock = Box::new(clock);
         self
+    }
+
+    /// Who lives in the home, for the program's other services.
+    pub fn residents(&self) -> Residents {
+        Residents(self.kept.clone())
     }
 
     pub fn write(&self, caller: &Caller, args: WriteArgs) -> Result<Written, Fault> {
@@ -572,7 +599,7 @@ mod tests {
         assert_eq!(tail.entries.len(), 20);
 
         // Folded again from more than one read's worth.
-        let Kept { log, .. } = dot.kept.into_inner().unwrap();
+        let Kept { log, .. } = Arc::into_inner(dot.kept).unwrap().into_inner().unwrap();
         let again = Dot::new(log).unwrap();
         let state = again.state(&setup_caller()).unwrap();
         assert_eq!(state.number, count);

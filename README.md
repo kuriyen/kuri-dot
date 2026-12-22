@@ -9,8 +9,9 @@ over [Kuri Link](https://github.com/kuriyen/kuri-link).
 
 > **Status:** the household is here, in `server/`: kept in an embedded
 > SQLite file behind an interface of its own, and served as the Kuri Link
-> app `dot`. Chat, and the Flutter package with its pages in `app/`, are
-> not here yet.
+> app `dot`. Chat between the home's people is here too, served as the app
+> `chat`; agents, what happens as it happens, files and reactions are not
+> yet, nor is the Flutter package with its pages in `app/`.
 
 ## The household
 
@@ -52,14 +53,54 @@ the number it was given: setup retries a write it never heard back from. A
 refused change takes no number. A fault's message is `<code>: <detail>`;
 `server/src/fault.rs` lists the codes.
 
+## Chat
+
+`chat/` is chat itself, a crate that knows neither the household nor Kuri
+Link: its contract (`chat/src/api.rs`), its rules
+(`chat/src/conversation.rs`), and what it asks of whoever serves it, which
+is to say who is asking, whom they may reach, and to keep the logs.
+`server/` serves it to a home.
+
+A conversation is a numbered log, only ever appended to. An edit, a recall
+and a new member are later entries, and everything shown is worked out from
+the log.
+
+- A direct conversation is between two dots, one for each pair. A group has
+  up to 500.
+- Someone added to a group sees it from there on. To anyone not in it, a
+  conversation is not found.
+- Replies make a tree, and a tree is one thread, named by its first message.
+- A message is edited, up to 20 times, or recalled by whoever wrote it. The
+  log keeps what it said before; no answer shows it.
+- A message is a list of blocks: text, code, a mention, a link.
+- Whoever writes picks the id of what they write, at random. Sent again
+  under the same id, it is written once.
+
+Only the home's people may use it, from the app or its page: a request
+whose claims name a person, the role `app` or `page`, and the household,
+which must still have them. A preview page may call nothing here, not even
+what only reads.
+
+| Method | What it does |
+|---|---|
+| `chat.direct` | the direct conversation with someone, begun if there is none |
+| `chat.group`, `chat.add` | makes a group; adds people to one |
+| `chat.list`, `chat.get` | the asker's conversations, last active first; one of them |
+| `chat.messages` | a page of a conversation, or of one thread |
+| `chat.say`, `chat.edit`, `chat.recall` | says something, changes it, takes it back |
+| `chat.read` | notes how far the asker has read |
+
+A fault's message is `<code>: <detail>`, as the household's is;
+`chat/src/fault.rs` lists the codes.
+
 ## Running it
 
 ```
 kuri-dot STATE
 ```
 
-STATE is a folder kuri-dot keeps everything in: the log
-(`household.sqlite`), its key, and the gateway's address. It pairs with the
+STATE is a folder kuri-dot keeps everything in: the household's log
+(`household.sqlite`), chat's (`chat.sqlite`), its key, and the gateway's address. It pairs with the
 gateway once, from a back-end ticket left in STATE as `gateway.ticket`,
 which it removes; from then on it finds the gateway by the address it kept.
 
