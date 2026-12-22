@@ -1017,9 +1017,8 @@ mod tests {
         home.change(allow(true));
         seen.agents = vec![helper];
         assert_eq!(people("bo").await, seen);
-        home.ask(device("ana", "app"), GROUP, &group("g2"))
-            .await
-            .unwrap();
+        let group = home.ask(device("ana", "app"), GROUP, &group("g2")).await;
+        let group: api::ConversationView = from_value(group.unwrap()).unwrap();
         let made: api::ConversationView = from_value(direct("bo").await.unwrap()).unwrap();
         let say = |id: &str| api::Say {
             conversation: made.id.clone(),
@@ -1030,9 +1029,25 @@ mod tests {
         home.ask(device("bo", "app"), SAY, &say("m1"))
             .await
             .unwrap();
+        let group = |id: &str| api::Say {
+            conversation: group.id.clone(),
+            ..say(id)
+        };
+        home.ask(device("bo", "app"), SAY, &group("m1"))
+            .await
+            .unwrap();
         home.change(allow(false));
-        let more = home.ask(device("bo", "app"), SAY, &say("m2")).await;
+        for say in [say("m2"), group("m2")] {
+            let more = home.ask(device("bo", "app"), SAY, &say).await;
+            assert_eq!(code(more), Code::Unreachable);
+        }
+        // In the group the agent is kept from its words to him as well, and
+        // an adult is not.
+        let more = home.ask(agent("helper", "ana"), SAY, &group("m3")).await;
         assert_eq!(code(more), Code::Unreachable);
+        home.ask(device("ana", "app"), SAY, &group("m4"))
+            .await
+            .unwrap();
 
         // Claims that name an agent as a person are no person's.
         let posing = home

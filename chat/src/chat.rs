@@ -54,8 +54,10 @@ pub trait Directory: Send + Sync {
     /// with a new one that does not exist, or no longer does. One of `there`
     /// that is gone since keeps nobody out: a group outlives its members.
     ///
-    /// Asked when a group is made or grows, and again at everything said in a
-    /// direct conversation, so that taking a dot's leave away ends that one.
+    /// Asked when a group is made or grows, and again at everything said: in
+    /// a direct conversation of the other, in a group of whoever says it. So
+    /// one whose leave is taken away says nothing more to those they are kept
+    /// from, and the others in a group go on.
     /// No dot is in both lists, nor twice in one; `new` may be empty.
     fn apart<'a>(&'a self, there: &'a [Dot], new: &'a [Dot]) -> Apart<'a>;
 
@@ -1083,13 +1085,17 @@ impl Folded {
             // An edit and a reaction say something too. A recall does not,
             // nor does taking a reaction back: they are always the writer's
             // to make.
-            Fact::Said { .. } | Fact::Edited { .. } | Fact::Reacted { on: true, .. }
-                if conversation.group().is_none() =>
-            {
+            Fact::Said { .. } | Fact::Edited { .. } | Fact::Reacted { on: true, .. } => {
                 there.retain(|dot| *dot != entry.by);
-                Next::Ask {
-                    there: vec![entry.by.clone()],
-                    new: there,
+                let by = vec![entry.by.clone()];
+                match conversation.group() {
+                    // Whoever else is kept apart in a group, or is gone from
+                    // it, keeps this one from nothing.
+                    Some(_) => Next::Ask { there, new: by },
+                    None => Next::Ask {
+                        there: by,
+                        new: there,
+                    },
                 }
             }
             _ => Next::Write,

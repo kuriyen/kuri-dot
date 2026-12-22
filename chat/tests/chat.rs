@@ -356,6 +356,78 @@ async fn those_kept_apart_are_in_no_conversation_together() {
 }
 
 #[tokio::test]
+async fn in_a_group_only_those_kept_apart_fall_silent() {
+    let home = Home::new();
+    let (kid, bot, ana) = (dot("kid"), dot("bot"), dot("ana"));
+    let g = home.group("ana", &["kid", "bot"]).await;
+    home.say(&g, "kid", "m").await;
+    home.say(&g, "ana", "n").await;
+    home.directory.part("kid", "bot");
+    for (by, name) in [(&kid, "k"), (&bot, "b")] {
+        let said = home.chat.say(by, say(&g, name, "x")).await;
+        assert_eq!(code(said), Code::Unreachable);
+        let on = home
+            .chat
+            .react(
+                by,
+                React {
+                    conversation: g.clone(),
+                    id: id(&format!("{name}r")),
+                    message: id("n"),
+                    emoji: "👍".into(),
+                    on: true,
+                },
+            )
+            .await;
+        assert_eq!(code(on), Code::Unreachable);
+    }
+    let edited = home.chat.edit(&kid, edit(&g, "e", "m", "x")).await;
+    assert_eq!(code(edited), Code::Unreachable);
+    // The others go on, and the two read, take back and leave.
+    home.say(&g, "ana", "o").await;
+    let page = home.chat.messages(&kid, messages(&g)).await.unwrap();
+    assert_eq!(names(&page.messages), ["m", "n", "o"]);
+    home.chat.recall(&kid, recall(&g, "r", "m")).await.unwrap();
+    let leave = Remove {
+        conversation: g.clone(),
+        id: id("out"),
+        members: vec![bot.clone()],
+    };
+    home.chat.remove(&ana, leave).await.unwrap();
+    home.say(&g, "kid", "p").await;
+}
+
+/// Two that may not be together are brought in at once by two servers, each
+/// of which sees only the one it brings.
+#[tokio::test]
+async fn those_brought_together_by_a_race_say_nothing() {
+    let store = Arc::new(Overtaken {
+        inner: Memory::default(),
+        first: Mutex::default(),
+    });
+    let home = Home::over(store.clone());
+    home.directory.part("kid", "bot");
+    let g = home.group("ana", &[]).await;
+    *store.first.lock().unwrap() = Some((
+        format!("talk/{g}"),
+        "a".into(),
+        r#"{"id":"a","by":"ana","at":9,"fact":{"fact":"added","members":["kid"]}}"#.into(),
+    ));
+    let add = Add {
+        conversation: g.clone(),
+        id: id("b"),
+        members: vec![dot("bot")],
+    };
+    let both = home.chat.add(&dot("ana"), add).await.unwrap();
+    assert_eq!(both.members.len(), 3);
+    for (by, name) in [("kid", "k"), ("bot", "l")] {
+        let said = home.chat.say(&dot(by), say(&g, name, "x")).await;
+        assert_eq!(code(said), Code::Unreachable);
+    }
+    home.say(&g, "ana", "m").await;
+}
+
+#[tokio::test]
 async fn adding_those_there_already_writes_nothing() {
     let home = Home::new();
     let g = home.group("ana", &["bo"]).await;

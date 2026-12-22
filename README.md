@@ -80,7 +80,9 @@ the log.
   once they have left, whoever has been in it the longest. Someone removed
   from the household is taken out by anyone in the group.
 - A minor is in no conversation with an agent until an owner says that they
-  may reach agents.
+  may reach agents. If that is taken back, neither says anything more in a
+  conversation that has both, until one of the two is out of it. The others
+  in a group go on, and what was said is still there to read.
 - Replies make a tree, and a tree is one thread, named by its first message.
 - A message is edited, up to 20 times, or recalled by whoever wrote it. The
   log keeps what it said before; no answer shows it.
