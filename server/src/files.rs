@@ -14,11 +14,15 @@ use std::time::Duration;
 
 use kuri_dot_chat::blocks::Bytes;
 use kuri_dot_chat::store::Answer;
-use kuri_dot_chat::{ConversationId, FileId, Files, StoreError};
+use kuri_dot_chat::{Code, ConversationId, Fault, FileId, Files, StoreError};
 use sha2::{Digest, Sha256};
 
 /// How long a file is kept for a message that is still to come.
 pub const WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How much of the disk files leave free. The logs are likely on the same
+/// one: files alone never keep a message from being written.
+pub const SPARE: u64 = 1 << 30;
 
 const TMP: &str = "tmp";
 
@@ -47,8 +51,10 @@ pub struct Incoming {
 }
 
 impl Incoming {
-    pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.file.write_all(bytes)?;
+    /// Adds `bytes` to it, if there is still room: others may be coming too.
+    pub fn write(&mut self, bytes: &[u8]) -> Result<(), Fault> {
+        room(&self.path, bytes.len() as u64)?;
+        self.file.write_all(bytes).map_err(storage)?;
         self.hash.update(bytes);
         self.size += bytes.len() as u64;
         Ok(())
@@ -60,6 +66,19 @@ impl Drop for Incoming {
         // It is not there any more if it was kept.
         let _ = fs::remove_file(&self.path);
     }
+}
+
+/// Refuses `size` more bytes at `path` if they would leave too little free.
+fn room(path: &Path, size: u64) -> Result<(), Fault> {
+    let free = fs4::available_space(path).map_err(storage)?;
+    if free.checked_sub(size).is_some_and(|left| left >= SPARE) {
+        return Ok(());
+    }
+    Err(Fault::new(Code::NoRoom, "too little room left for files"))
+}
+
+fn storage(e: io::Error) -> Fault {
+    Fault::new(Code::Storage, format!("the files: {e}"))
 }
 
 impl Folder {
@@ -94,19 +113,24 @@ impl Folder {
         })
     }
 
-    /// Begins a file.
-    pub async fn begin(&self) -> Result<Incoming, StoreError> {
-        self.ask(|folder| {
+    /// Begins a file of `size` bytes, if there is room for it.
+    pub async fn begin(&self, size: u64) -> Result<Incoming, Fault> {
+        let begun = self.ask(move |folder| {
+            if let Err(fault) = room(&folder.root, size) {
+                return Ok(Err(fault));
+            }
             let name = folder.next.fetch_add(1, Ordering::Relaxed);
             let path = folder.root.join(TMP).join(name.to_string());
-            Ok(Incoming {
+            Ok(Ok(Incoming {
                 file: File::create_new(&path)?,
                 path,
                 hash: Sha256::new(),
                 size: 0,
-            })
-        })
-        .await
+            }))
+        });
+        begun
+            .await
+            .map_err(|e| Fault::new(Code::Storage, e.to_string()))?
     }
 
     /// Keeps a file whose bytes are all there. It is on disk when this
@@ -249,7 +273,7 @@ mod tests {
     }
 
     async fn put(folder: &Folder, bytes: &[u8]) -> Bytes {
-        let mut file = folder.begin().await.unwrap();
+        let mut file = folder.begin(bytes.len() as u64).await.unwrap();
         file.write(bytes).unwrap();
         folder.keep(&talk(), file).await.unwrap()
     }
@@ -271,7 +295,7 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(folder.size(&talk(), &abc.file).await.unwrap(), Some(3));
-        let mut dropped = folder.begin().await.unwrap();
+        let mut dropped = folder.begin(9).await.unwrap();
         dropped.write(b"half").unwrap();
         drop(dropped);
         let tmp = dir.path().join(TMP);
@@ -283,6 +307,20 @@ mod tests {
         let folder = Folder::open(dir.path()).unwrap();
         assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
         assert_eq!(folder.size(&talk(), &abc.file).await.unwrap(), Some(3));
+    }
+
+    #[tokio::test]
+    async fn files_leave_some_of_the_disk_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::open(dir.path()).unwrap();
+        let free = fs4::available_space(dir.path()).unwrap();
+        // Others write to this disk meanwhile, though not half as much.
+        for size in [u64::MAX, free, free - SPARE / 2] {
+            let refused = folder.begin(size).await.unwrap_err();
+            assert_eq!(refused.code, Code::NoRoom);
+        }
+        assert_eq!(fs::read_dir(dir.path().join(TMP)).unwrap().count(), 0);
+        assert_eq!(room(dir.path(), 0), Ok(()));
     }
 
     #[tokio::test]

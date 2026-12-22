@@ -179,7 +179,7 @@ impl ChatService {
         let ask: Upload = decode(args)?;
         self.chat.may_upload(&me, &ask).await.map_err(failed)?;
         let place = self.transfers.begin(&me).map_err(failed)?;
-        let file = self.files.begin().await.map_err(storage)?;
+        let file = self.files.begin(ask.size).await.map_err(failed)?;
         Ok(Box::new(move |duplex| {
             Box::pin(async move { transfer::take(&self.files, &ask, file, duplex, place).await })
         }))

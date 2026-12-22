@@ -51,13 +51,16 @@ pub enum Code {
     NoFile,
     /// The file is larger than one may be.
     TooLarge,
+    /// There is too little room left where files are kept to take one more.
+    /// Said by the host. Messages without a file are still taken.
+    NoRoom,
     /// Chat's own storage failed. Asked again under the same id, a write is
     /// still written once.
     Storage,
 }
 
 /// Every code, for tests and documentation.
-pub const CODES: [Code; 19] = [
+pub const CODES: [Code; 20] = [
     Code::NotMember,
     Code::BadId,
     Code::BadContent,
@@ -76,6 +79,7 @@ pub const CODES: [Code; 19] = [
     Code::TooManyStreams,
     Code::NoFile,
     Code::TooLarge,
+    Code::NoRoom,
     Code::Storage,
 ];
 
@@ -101,6 +105,7 @@ impl Code {
             Code::TooManyStreams => "too_many_streams",
             Code::NoFile => "no_file",
             Code::TooLarge => "too_large",
+            Code::NoRoom => "no_room",
             Code::Storage => "storage",
         }
     }

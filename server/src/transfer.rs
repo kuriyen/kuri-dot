@@ -117,12 +117,8 @@ async fn receive(
         left = left
             .checked_sub(chunk.len() as u64)
             .ok_or_else(|| wrong(format!("more than the {} bytes it was to be", ask.size)))?;
-        (file, chunk) = off_thread(move || {
-            file.write(&chunk)?;
-            Ok((file, chunk))
-        })
-        .await
-        .map_err(storage)?;
+        let written = off_thread(move || Ok(file.write(&chunk).map(|()| (file, chunk))));
+        (file, chunk) = written.await.map_err(storage)??;
     }
     if left > 0 {
         return Err(wrong(format!("{left} of {} bytes are missing", ask.size)));

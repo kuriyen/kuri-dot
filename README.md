@@ -132,6 +132,8 @@ against the size, and ask for the rest from where they stopped.
 
 - Six files at once for one person and 24 in the home, sent and fetched
   together. One more is `too_many_streams`: ask again when another is done.
+- Files leave 1 GiB of the disk free. One that would not is refused with
+  `no_room`; messages without a file are still taken.
 - A name or a type is what the sender says. Show a file by them; do not run
   or open anything for them.
 - A file no message has is removed after a day or two: one that was never
