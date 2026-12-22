@@ -10,7 +10,7 @@ over [Kuri Link](https://github.com/kuriyen/kuri-link).
 > **Status:** the household is here, in `server/`: kept in an embedded
 > SQLite file behind an interface of its own, and served as the Kuri Link
 > app `dot`. Chat between the home's people is here too, served as the app
-> `chat`, and the home's agents talk there too. Files are not here yet.
+> `chat`, and the home's agents talk there too, with pictures and files.
 > kuri-dot has no pages of its own: those are the Kuri app's.
 
 ## The household
