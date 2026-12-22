@@ -1666,8 +1666,11 @@ name = "kuri-dot-calendar"
 version = "0.0.0"
 dependencies = [
  "jiff",
+ "jiff-tzdb",
+ "kuri-dot-log",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

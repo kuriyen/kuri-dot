@@ -15,7 +15,7 @@
 use std::fmt;
 
 use jiff::civil::{Date, DateTime, Weekday};
-use jiff::tz::TimeZone;
+use jiff::tz::{TimeZone, TimeZoneDatabase};
 use jiff::{Timestamp, ToSpan};
 use serde::{Deserialize, Serialize};
 
@@ -151,9 +151,41 @@ impl From<Weekday> for DayOfWeek {
     }
 }
 
+/// What each time zone's clocks do, and when. Countries change it, a few
+/// times a year.
+#[derive(Debug, Clone)]
+pub struct Zones(TimeZoneDatabase);
+
+impl Default for Zones {
+    /// Those built into the program, as new as its build.
+    fn default() -> Zones {
+        Zones(TimeZoneDatabase::bundled())
+    }
+}
+
+impl Zones {
+    pub fn new(zones: TimeZoneDatabase) -> Zones {
+        Zones(zones)
+    }
+
+    fn get(&self, zone: &str) -> Option<TimeZone> {
+        self.0.get(zone).ok()
+    }
+
+    /// Refuses a zone that is not among them. To be asked before something
+    /// is written, and never of what is: a newer program may have known it.
+    pub fn check(&self, zone: &str) -> Result<(), Bad> {
+        match self.get(zone) {
+            Some(_) => Ok(()),
+            None => bad(format!("{zone:?} is not a time zone")),
+        }
+    }
+}
+
 /// Some days of someone's: those they look at.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Days {
+    zones: Zones,
     first: Date,
     last: Date,
     start: Timestamp,
@@ -162,24 +194,30 @@ pub struct Days {
 
 impl Days {
     /// From `first` to `last`, both included, as days are in `zone`.
-    pub fn new(first: Date, last: Date, zone: &str) -> Result<Days, Bad> {
-        let zone = place(zone)?;
+    pub fn new(zones: &Zones, first: Date, last: Date, zone: &str) -> Result<Days, Bad> {
+        zones.check(zone)?;
         if last < first {
             return bad(format!("{last} is before {first}"));
         }
         let after = near(last)?.saturating_add(1.day());
         let start = |day: Date| {
-            day.to_zoned_datetime(zone.clone())
-                .map(|at| at.timestamp())
-                .map_err(|e| Bad(e.to_string()))
+            instant(zones, zone, day.into()).ok_or_else(|| Bad(format!("{day} is too far off")))
         };
         Ok(Days {
+            zones: zones.clone(),
             first,
             last,
             start: start(first)?,
             end: start(after)?,
         })
     }
+}
+
+/// When a zone's clocks show `time`. If they skip it as they are put forward,
+/// it is as much later; if they show it twice, it is the first.
+fn instant(zones: &Zones, zone: &str, time: DateTime) -> Option<Timestamp> {
+    let at = time.to_zoned_datetime(zones.get(zone)?).ok()?;
+    Some(at.timestamp())
 }
 
 /// One time of an event.
@@ -191,7 +229,7 @@ pub struct Span {
     pub on: Date,
     pub when: When,
     /// The instants it begins and ends at; none for whole days, which are at
-    /// others for others.
+    /// others for others, and none in a zone this program does not know.
     pub instants: Option<(Timestamp, Timestamp)>,
 }
 
@@ -200,10 +238,6 @@ fn near(date: Date) -> Result<Date, Bad> {
         return bad(format!("{date} is after the year {LAST_YEAR}"));
     }
     Ok(date)
-}
-
-fn place(zone: &str) -> Result<TimeZone, Bad> {
-    TimeZone::get(zone).map_err(|_| Bad(format!("{zone:?} is not a time zone")))
 }
 
 impl When {
@@ -215,6 +249,8 @@ impl When {
         }
     }
 
+    /// What must hold whatever the zones' rules are: [`Zones::check`] says
+    /// whether its zone is one.
     pub fn check(&self) -> Result<(), Bad> {
         near(self.first())?;
         let long = |first: Date, last: Date| {
@@ -223,7 +259,9 @@ impl When {
         };
         match self {
             When::Timed { start, end, zone } => {
-                place(zone)?;
+                if zone.is_empty() || zone.len() > 64 || zone.chars().any(char::is_control) {
+                    return bad(format!("{zone:?} is not a time zone"));
+                }
                 if start.second() != 0 || start.subsec_nanosecond() != 0 {
                     return bad("it begins on a minute");
                 }
@@ -236,7 +274,6 @@ impl When {
                 if end <= start {
                     return bad("it ends before it begins, or as it does");
                 }
-                self.instants()?;
             }
             When::Days { first, last } => {
                 if last < first {
@@ -252,30 +289,22 @@ impl When {
         Ok(())
     }
 
-    /// The instants it begins and ends at; none for whole days. A time of
-    /// day that is skipped as clocks are put forward is as much later, and
-    /// of one that is there twice it is the first. If it would then end
-    /// before it begins, it is as long as the clocks said it was.
-    fn instants(&self) -> Result<Option<(Timestamp, Timestamp)>, Bad> {
+    /// The instants it begins and ends at; none for whole days, and none in
+    /// a zone that is not known. If it would end before it begins, since the
+    /// time it begins at is skipped, it is as long as the clocks said it was.
+    fn instants(&self, zones: &Zones) -> Option<(Timestamp, Timestamp)> {
         let When::Timed { start, end, zone } = self else {
-            return Ok(None);
+            return None;
         };
-        let zone = place(zone)?;
-        let at = |time: &DateTime| {
-            time.to_zoned_datetime(zone.clone())
-                .map(|at| at.timestamp())
-                .map_err(|e| Bad(e.to_string()))
-        };
-        let (from, to) = (at(start)?, at(end)?);
+        let (from, to) = (instant(zones, zone, *start)?, instant(zones, zone, *end)?);
         if to > from {
-            return Ok(Some((from, to)));
+            return Some((from, to));
         }
-        let to = from.checked_add(start.duration_until(*end));
-        Ok(Some((from, to.map_err(|e| Bad(e.to_string()))?)))
+        Some((from, from.checked_add(start.duration_until(*end)).ok()?))
     }
 
     /// The same on another date; none past the end of all dates.
-    fn on(&self, date: Date) -> Option<When> {
+    pub(crate) fn on(&self, date: Date) -> Option<When> {
         let days = self.first().until(date).ok()?;
         Some(match self {
             When::Timed { start, end, zone } => When::Timed {
@@ -290,32 +319,35 @@ impl When {
         })
     }
 
-    fn span(self, on: Date) -> Result<Span, Bad> {
-        Ok(Span {
+    pub(crate) fn span(self, on: Date, days: &Days) -> Span {
+        Span {
             on,
-            instants: self.instants()?,
+            instants: self.instants(&days.zones),
             when: self,
-        })
+        }
     }
 
-    /// Whether some of it is on those days.
-    pub fn is_on(&self, days: &Days) -> Result<bool, Bad> {
-        Ok(match (self, self.instants()?) {
-            (When::Days { first, last }, _) => *first <= days.last && *last >= days.first,
+    /// Whether some of it is on those days. In a zone that is not known it
+    /// is on the dates it says.
+    pub fn is_on(&self, days: &Days) -> bool {
+        match (self, self.instants(&days.zones)) {
             (_, Some((start, end))) => start < days.end && end > days.start,
-            (_, None) => false,
-        })
+            (When::Days { first, last }, _) => *first <= days.last && *last >= days.first,
+            (When::Timed { start, end, .. }, _) => {
+                start.date() <= days.last && *end > days.first.into()
+            }
+        }
     }
 
     /// Its times, or its only one, that are on those days, the first of them
     /// first.
-    pub fn times(&self, repeat: Option<&Repeat>, days: &Days) -> Result<Vec<Span>, Bad> {
+    pub fn times(&self, repeat: Option<&Repeat>, days: &Days) -> Vec<Span> {
         let Some(repeat) = repeat else {
-            let mut times = Vec::new();
-            if self.is_on(days)? {
-                times.push(self.clone().span(self.first())?);
-            }
-            return Ok(times);
+            let its = self.is_on(days).then(|| self.clone());
+            return its
+                .map(|when| when.span(self.first(), days))
+                .into_iter()
+                .collect();
         };
         // From long enough before them that it may still go on, or that a
         // zone's date is behind; to as long after.
@@ -326,18 +358,13 @@ impl When {
         let length = length.map_or(0, |span| span.get_days()) + 2;
         let from = days.first.saturating_sub(length.days());
         let to = days.last.saturating_add(2.days());
-        let mut times = Vec::new();
-        for date in repeat.dates(self.first(), from) {
-            if date > to {
-                break;
-            }
-            if let Some(when) = self.on(date)
-                && when.is_on(days)?
-            {
-                times.push(when.span(date)?);
-            }
-        }
-        Ok(times)
+        repeat
+            .dates(self.first(), from)
+            .take_while(|date| *date <= to)
+            .filter_map(|date| Some((date, self.on(date)?)))
+            .filter(|(_, when)| when.is_on(days))
+            .map(|(date, when)| when.span(date, days))
+            .collect()
     }
 
     /// Whether the event has a time that was to begin on `date`.

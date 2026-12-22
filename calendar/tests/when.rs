@@ -4,7 +4,7 @@
 use jiff::ToSpan;
 use jiff::civil::{Date, date};
 use kuri_dot_calendar::when::{DayOfWeek, LAST_YEAR, MAX_COUNT};
-use kuri_dot_calendar::{Days, Every, MonthOn, Repeat, Span, Until, When};
+use kuri_dot_calendar::{Days, Every, MonthOn, Repeat, Span, Until, When, Zones};
 
 fn timed(start: &str, end: &str, zone: &str) -> When {
     When::Timed {
@@ -12,6 +12,10 @@ fn timed(start: &str, end: &str, zone: &str) -> When {
         end: end.parse().unwrap(),
         zone: zone.into(),
     }
+}
+
+fn zones() -> Zones {
+    Zones::default()
 }
 
 fn day(on: Date) -> When {
@@ -127,8 +131,8 @@ fn each_way_to_repeat_is_what_it_says() {
                 // Looked at from the first, and from far into it.
                 for from in [first, first.checked_add(431.days()).unwrap()] {
                     let seen = |r: &Repeat| -> Vec<Date> {
-                        let days = Days::new(from, end, "UTC").unwrap();
-                        let times = day(first).times(Some(r), &days).unwrap();
+                        let days = Days::new(&zones(), from, end, "UTC").unwrap();
+                        let times = day(first).times(Some(r), &days);
                         times.iter().map(|s| s.on).collect()
                     };
                     let after = |all: &[Date]| -> Vec<Date> {
@@ -151,10 +155,10 @@ fn each_way_to_repeat_is_what_it_says() {
 #[test]
 fn a_date_that_is_not_there_is_passed_over() {
     let first = date(2027, 1, 31);
-    let year = Days::new(date(2027, 1, 1), date(2027, 12, 31), "UTC").unwrap();
+    let year = Days::new(&zones(), date(2027, 1, 1), date(2027, 12, 31), "UTC").unwrap();
     let monthly = every(Every::Month { on: MonthOn::Date });
     assert_eq!(
-        on(&day(first).times(Some(&monthly), &year).unwrap()),
+        on(&day(first).times(Some(&monthly), &year)),
         [
             "2027-01-31",
             "2027-03-31",
@@ -166,11 +170,9 @@ fn a_date_that_is_not_there_is_passed_over() {
         ]
     );
     let leap = date(2028, 2, 29);
-    let long = Days::new(date(2028, 1, 1), date(2040, 12, 31), "UTC").unwrap();
+    let long = Days::new(&zones(), date(2028, 1, 1), date(2040, 12, 31), "UTC").unwrap();
     assert_eq!(
-        on(&day(leap)
-            .times(Some(&every(Every::Year {})), &long)
-            .unwrap()),
+        on(&day(leap).times(Some(&every(Every::Year {})), &long)),
         ["2028-02-29", "2032-02-29", "2036-02-29", "2040-02-29"]
     );
 }
@@ -178,9 +180,15 @@ fn a_date_that_is_not_there_is_passed_over() {
 #[test]
 fn it_stays_at_its_time_of_day_as_clocks_change() {
     let weekly = |on| every(Every::Week { on: vec![on] });
-    let days = Days::new(date(2027, 3, 8), date(2027, 3, 21), "Asia/Shanghai").unwrap();
+    let days = Days::new(
+        &zones(),
+        date(2027, 3, 8),
+        date(2027, 3, 21),
+        "Asia/Shanghai",
+    )
+    .unwrap();
     let ny = timed("2027-03-01T09:00", "2027-03-01T10:00", "America/New_York");
-    let times = ny.times(Some(&weekly(DayOfWeek::Mon)), &days).unwrap();
+    let times = ny.times(Some(&weekly(DayOfWeek::Mon)), &days);
     // Clocks there are put forward on 14 March.
     assert_eq!(
         times.iter().map(utc).collect::<Vec<_>>(),
@@ -190,9 +198,7 @@ fn it_stays_at_its_time_of_day_as_clocks_change() {
         ]
     );
     let shanghai = timed("2027-03-01T09:00", "2027-03-01T10:00", "Asia/Shanghai");
-    let times = shanghai
-        .times(Some(&weekly(DayOfWeek::Mon)), &days)
-        .unwrap();
+    let times = shanghai.times(Some(&weekly(DayOfWeek::Mon)), &days);
     assert_eq!(
         times.iter().map(utc).collect::<Vec<_>>(),
         [
@@ -206,10 +212,10 @@ fn it_stays_at_its_time_of_day_as_clocks_change() {
 fn an_hour_that_is_skipped_or_there_twice() {
     let zone = "America/New_York";
     let at = |start: &str, end: &str, on: Date| {
-        let days = Days::new(on, on, zone).unwrap();
+        let days = Days::new(&zones(), on, on, zone).unwrap();
         let when = timed(start, end, zone);
         when.check().unwrap();
-        let times = when.times(Some(&every(Every::Day {})), &days).unwrap();
+        let times = when.times(Some(&every(Every::Day {})), &days);
         assert_eq!(times.len(), 1, "{times:?}");
         utc(&times[0])
     };
@@ -235,28 +241,34 @@ fn an_hour_that_is_skipped_or_there_twice() {
 fn days_are_those_of_who_looks() {
     // Nine in the evening in New York is the next morning in Shanghai.
     let when = timed("2027-06-01T21:00", "2027-06-01T22:00", "America/New_York");
-    let is_on = |on: Date, zone: &str| when.is_on(&Days::new(on, on, zone).unwrap()).unwrap();
+    let is_on = |on: Date, zone: &str| when.is_on(&Days::new(&zones(), on, on, zone).unwrap());
     assert!(is_on(date(2027, 6, 1), "America/New_York"));
     assert!(!is_on(date(2027, 6, 1), "Asia/Shanghai"));
     assert!(is_on(date(2027, 6, 2), "Asia/Shanghai"));
     // The same when it repeats, and across the whole width of the zones.
     let when = timed("2027-06-01T23:00", "2027-06-01T23:30", "Pacific/Pago_Pago");
-    let days = Days::new(date(2027, 6, 9), date(2027, 6, 9), "Pacific/Kiritimati").unwrap();
-    let times = when.times(Some(&every(Every::Day {})), &days).unwrap();
+    let days = Days::new(
+        &zones(),
+        date(2027, 6, 9),
+        date(2027, 6, 9),
+        "Pacific/Kiritimati",
+    )
+    .unwrap();
+    let times = when.times(Some(&every(Every::Day {})), &days);
     assert_eq!(on(&times), ["2027-06-07"]);
     // A whole day is on its date for everyone.
     let birthday = day(date(2027, 6, 1));
     for zone in ["Pacific/Kiritimati", "Pacific/Pago_Pago"] {
-        let its = Days::new(date(2027, 6, 1), date(2027, 6, 1), zone).unwrap();
-        let next = Days::new(date(2027, 6, 2), date(2027, 6, 2), zone).unwrap();
-        assert!(birthday.is_on(&its).unwrap() && !birthday.is_on(&next).unwrap());
+        let its = Days::new(&zones(), date(2027, 6, 1), date(2027, 6, 1), zone).unwrap();
+        let next = Days::new(&zones(), date(2027, 6, 2), date(2027, 6, 2), zone).unwrap();
+        assert!(birthday.is_on(&its) && !birthday.is_on(&next));
     }
 }
 
 #[test]
 fn what_ends_as_a_day_begins_is_not_on_it() {
     let when = timed("2027-06-01T22:00", "2027-06-02T00:00", "UTC");
-    let on = |on: Date| when.is_on(&Days::new(on, on, "UTC").unwrap()).unwrap();
+    let on = |on: Date| when.is_on(&Days::new(&zones(), on, on, "UTC").unwrap());
     assert!(on(date(2027, 6, 1)) && !on(date(2027, 6, 2)));
 }
 
@@ -266,9 +278,9 @@ fn what_goes_on_from_before_is_there() {
         first: date(2027, 6, 1),
         last: date(2027, 6, 10),
     };
-    let days = Days::new(date(2027, 7, 9), date(2027, 7, 9), "UTC").unwrap();
+    let days = Days::new(&zones(), date(2027, 7, 9), date(2027, 7, 9), "UTC").unwrap();
     let monthly = every(Every::Month { on: MonthOn::Date });
-    let times = trip.times(Some(&monthly), &days).unwrap();
+    let times = trip.times(Some(&monthly), &days);
     assert_eq!(on(&times), ["2027-07-01"]);
     assert_eq!(
         times[0].when,
@@ -277,7 +289,7 @@ fn what_goes_on_from_before_is_there() {
             last: date(2027, 7, 10),
         }
     );
-    assert!(trip.times(None, &days).unwrap().is_empty());
+    assert!(trip.times(None, &days).is_empty());
 }
 
 #[test]
@@ -296,12 +308,12 @@ fn a_time_is_named_by_its_date() {
 fn far_off_is_no_trouble() {
     let last = date(LAST_YEAR, 12, 31);
     let after = last.tomorrow().unwrap();
-    assert!(Days::new(last, after, "UTC").is_err());
+    assert!(Days::new(&zones(), last, after, "UTC").is_err());
     assert!(day(after).check().is_err());
     // The longest there may be, on the last days there are, at either edge
     // of the zones.
     for zone in ["Pacific/Kiritimati", "Pacific/Pago_Pago"] {
-        let days = Days::new(date(LAST_YEAR, 12, 1), last, zone).unwrap();
+        let days = Days::new(&zones(), date(LAST_YEAR, 12, 1), last, zone).unwrap();
         let mut when = timed("9000-12-02T23:00", "9001-12-02T23:00", zone);
         when.check().unwrap();
         for each in [
@@ -309,11 +321,11 @@ fn far_off_is_no_trouble() {
             Every::Month { on: MonthOn::Date },
             Every::Year {},
         ] {
-            assert!(!when.times(Some(&every(each)), &days).unwrap().is_empty());
+            assert!(!when.times(Some(&every(each)), &days).is_empty());
         }
         // It is found at once, and not counted up to from the first.
         when = day(date(1, 1, 1));
-        let times = when.times(Some(&every(Every::Day {})), &days).unwrap();
+        let times = when.times(Some(&every(Every::Day {})), &days);
         assert_eq!(times.len(), 31);
     }
 }
@@ -324,7 +336,13 @@ fn what_is_no_time_is_refused() {
     assert!(why(timed("2027-06-01T09:00", "2027-06-01T09:00", "UTC")).contains("ends before"));
     assert!(why(timed("2027-06-01T09:00", "2027-06-01T08:00", "UTC")).contains("ends before"));
     assert!(why(timed("2027-06-01T09:00:30", "2027-06-01T10:00", "UTC")).contains("minute"));
-    assert!(why(timed("2027-06-01T09:00", "2027-06-01T10:00", "Mars/Base")).contains("Mars/Base"));
+    assert!(why(timed("2027-06-01T09:00", "2027-06-01T10:00", "")).contains("time zone"));
+    // It may be one for a newer program, so only who writes is told.
+    timed("2027-06-01T09:00", "2027-06-01T10:00", "Mars/Base")
+        .check()
+        .unwrap();
+    assert!(zones().check("Mars/Base").is_err());
+    zones().check("Asia/Shanghai").unwrap();
     assert!(why(timed("2027-06-01T09:00", "2028-06-02T10:00", "UTC")).contains("longer"));
     let (first, last) = (date(2027, 6, 2), date(2027, 6, 1));
     assert!(why(When::Days { first, last }).contains("before its first"));
