@@ -2,13 +2,13 @@
 //! to a log, and answered from the log.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::ops::Deref;
+use std::sync::Arc;
 
+use kuri_dot_log::folded::{self as log, Fold, Logs};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+
+pub use kuri_dot_log::directory::{Apart, Directory};
 
 use crate::api::{
     Add, Changed, Changes, ConversationView, Conversations, Cursor, Direct, Download, Edit, Event,
@@ -21,7 +21,7 @@ use crate::entry::{Entry, Fact};
 use crate::fault::{Code, Fault};
 use crate::files::Files;
 use crate::id::{ConversationId, Dot, FileId, MessageId};
-use crate::store::{Answer, Change, Row, Store, StoreError};
+use crate::store::{Change, Row, Store, StoreError};
 
 /// The most messages, or conversations, in one answer, and how many if the
 /// asker does not say.
@@ -36,9 +36,6 @@ pub const MAX_ANSWER: usize = 512 * 1024;
 /// The most dots a reaction names in an answer. Its count is of them all.
 pub const MAX_NAMED: usize = 10;
 
-/// How much is read from the store at a time.
-const ROWS: usize = 500;
-
 /// How many messages' words are read at a time, each up to
 /// [`crate::blocks::MAX_BYTES`].
 const WORDS: usize = 25;
@@ -47,46 +44,16 @@ const WORDS: usize = 25;
 /// begins it: its id is this, so of two that begin it at once one is written.
 const BEGIN: &str = "begin";
 
-/// Whom a dot may be in a conversation with. The host's to say.
-pub trait Directory: Send + Sync {
-    /// Two dots that may not be in one conversation, if there are any once
-    /// `new` join `there`: one of `new`, and one of either. Nobody may be
-    /// with a new one that does not exist, or no longer does. One of `there`
-    /// that is gone since keeps nobody out: a group outlives its members.
-    ///
-    /// Asked when a group is made or grows, and again at everything said: in
-    /// a direct conversation of the other, in a group of whoever says it. So
-    /// one whose leave is taken away says nothing more to those they are kept
-    /// from, and the others in a group go on.
-    /// No dot is in both lists, nor twice in one; `new` may be empty.
-    fn apart<'a>(&'a self, there: &'a [Dot], new: &'a [Dot]) -> Apart<'a>;
-
-    /// Those of `dots` that are no more: not kept from anyone, but not the
-    /// host's any longer. Whoever is left in a group may take them out.
-    fn gone<'a>(&'a self, dots: &'a [Dot]) -> Answer<'a, Vec<Dot>>;
-}
-
-/// What a [`Directory`] answers with.
-pub type Apart<'a> =
-    Pin<Box<dyn Future<Output = Result<Option<(Dot, Dot)>, StoreError>> + Send + 'a>>;
-
 /// Chat, for a host that has proved who is asking: the `me` of every method
 /// is never something a request says of itself.
 pub struct Chat {
-    store: Arc<dyn Store>,
+    /// Every log folded, brought up to the store's newest change at each
+    /// request. A store may have other writers than this one. What a message
+    /// says is not kept, and is read after.
+    logs: Logs<Folded>,
     files: Arc<dyn Files>,
     directory: Arc<dyn Directory>,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
-    /// Every log folded, brought up to the store's newest change at each
-    /// request. A store may have other writers than this one.
-    ///
-    /// Held to work something out and never while the store is asked, so
-    /// that nobody waits here for a disk: what a message says is read after.
-    folded: RwLock<Folded>,
-    /// How many times folding has begun, and held while it is done, the last
-    /// that ended well.
-    begun: AtomicU64,
-    ended: Mutex<u64>,
     /// Held by whoever says something with a file, from seeing that it is
     /// there until it is said, and alone by a sweep.
     saying: tokio::sync::RwLock<()>,
@@ -100,8 +67,6 @@ impl std::fmt::Debug for Chat {
 
 #[derive(Default)]
 struct Folded {
-    /// The store's newest change folded.
-    change: u64,
     conversations: HashMap<ConversationId, Conversation>,
     /// Those whose log holds something that does not read, and why. They are
     /// set aside as far as they were folded: what comes after cannot be
@@ -170,13 +135,10 @@ impl Chat {
         clock: impl Fn() -> u64 + Send + Sync + 'static,
     ) -> Chat {
         Chat {
-            store,
+            logs: Logs::new(store),
             files,
             directory,
             clock: Box::new(clock),
-            folded: RwLock::default(),
-            begun: AtomicU64::new(0),
-            ended: Mutex::default(),
             saying: tokio::sync::RwLock::default(),
         }
     }
@@ -469,11 +431,8 @@ impl Chat {
                 number,
             };
             let body = serde_json::to_string(&mark).expect("a mark serializes");
-            self.store
-                .append(&format!("{DOT}{me}"), &id, &body)
-                .await
-                .map_err(storage)?;
-            self.follow().await?;
+            let log = format!("{DOT}{me}");
+            self.logs.append(&log, &id, &body).await.map_err(storage)?;
         }
         self.view(me, &ask.conversation).await
     }
@@ -600,7 +559,12 @@ impl Chat {
         let mut told = BTreeSet::new();
         let mut room = MAX_ANSWER;
         'full: while at < newest {
-            let rows = self.store.read(&log, at, WORDS).await.map_err(storage)?;
+            let rows = self
+                .logs
+                .store()
+                .read(&log, at, WORDS)
+                .await
+                .map_err(storage)?;
             if rows.is_empty() {
                 return Err(broken(&log, at + 1, "it is gone"));
             }
@@ -737,7 +701,7 @@ impl Chat {
     /// cursor of [`Chat::updates`], as [`Store::changed`] does.
     pub async fn changed(&self, after: &Cursor) -> Result<(), Fault> {
         let Seen(change, _) = Seen::parse(after)?;
-        self.store.changed(change).await.map_err(storage)
+        self.logs.store().changed(change).await.map_err(storage)
     }
 
     /// Writes `entry` and answers with `message` as it reads then.
@@ -808,11 +772,8 @@ impl Chat {
     /// Appends `entry` and folds what is in the log then.
     async fn append(&self, id: &ConversationId, entry: &Entry) -> Result<(), Fault> {
         let body = serde_json::to_string(entry).expect("an entry serializes");
-        self.store
-            .append(&talk(id), entry.id.as_str(), &body)
-            .await
-            .map_err(storage)?;
-        self.follow().await
+        let (log, id) = (talk(id), entry.id.as_str());
+        self.logs.append(&log, id, &body).await.map_err(storage)
     }
 
     /// Whether the log holds `entry` and it counted. Not if its id is
@@ -842,84 +803,12 @@ impl Chat {
         }
     }
 
-    fn folded(&self) -> RwLockReadGuard<'_, Folded> {
-        self.folded.read().unwrap_or_else(PoisonError::into_inner)
+    fn folded(&self) -> impl Deref<Target = log::Folded<Folded>> + '_ {
+        self.logs.folded()
     }
 
-    fn folding(&self) -> RwLockWriteGuard<'_, Folded> {
-        self.folded.write().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Folds every log as far as the store had it when this was called, or
-    /// further. Many who ask at once are answered by one look at the store:
-    /// whoever waited while one began and ended has what they came for.
     async fn follow(&self) -> Result<(), Fault> {
-        let before = self.begun.load(Ordering::SeqCst);
-        let mut ended = self.ended.lock().await;
-        if *ended > before {
-            return Ok(());
-        }
-        let this = self.begun.fetch_add(1, Ordering::SeqCst) + 1;
-        self.fold().await?;
-        *ended = this;
-        Ok(())
-    }
-
-    /// Only one of these runs at a time: see [`Chat::follow`].
-    async fn fold(&self) -> Result<(), Fault> {
-        loop {
-            let after = self.folded().change;
-            let changes = self.store.changes(after, ROWS).await.map_err(storage)?;
-            let all = changes.len() < ROWS;
-            for change in changes {
-                if let Some(id) = change.log.strip_prefix(TALK) {
-                    // Another name is no conversation's: not chat's log.
-                    if let Ok(id) = id.parse::<ConversationId>() {
-                        self.fold_talk(&change, &id).await?;
-                    }
-                } else if let Some(dot) = change.log.strip_prefix(DOT)
-                    && let Ok(dot) = dot.parse()
-                {
-                    self.fold_marks(&change, &dot).await?;
-                }
-                self.folding().change = change.change;
-            }
-            if all {
-                return Ok(());
-            }
-        }
-    }
-
-    async fn fold_talk(&self, change: &Change, id: &ConversationId) -> Result<(), Fault> {
-        loop {
-            let newest = {
-                let folded = self.folded();
-                if folded.broken.contains_key(id) {
-                    return Ok(());
-                }
-                let conversation = folded.conversations.get(id);
-                conversation.map_or(0, Conversation::newest)
-            };
-            let rows = self.store.read(&change.log, newest, ROWS).await;
-            let rows = rows.map_err(storage)?;
-            let mut folded = self.folding();
-            folded.fold_talk(change, id, &rows);
-            if rows.len() < ROWS {
-                return Ok(());
-            }
-        }
-    }
-
-    async fn fold_marks(&self, change: &Change, dot: &Dot) -> Result<(), Fault> {
-        loop {
-            let newest = self.folded().marks.get(dot).map_or(0, |marks| marks.newest);
-            let rows = self.store.read(&change.log, newest, ROWS).await;
-            let rows = rows.map_err(storage)?;
-            self.folding().fold_marks(change, dot, &rows);
-            if rows.len() < ROWS {
-                return Ok(());
-            }
-        }
+        self.logs.follow().await.map_err(storage)
     }
 
     /// Refuses `others` that may not be in one conversation with `me` and
@@ -957,7 +846,8 @@ impl Chat {
     async fn at(&self, id: &ConversationId, number: u64) -> Result<Entry, Fault> {
         let log = talk(id);
         let rows = self
-            .store
+            .logs
+            .store()
             .read(&log, number - 1, 1)
             .await
             .map_err(storage)?;
@@ -999,7 +889,7 @@ impl Chat {
                 last = next;
             }
             let count = (last - first + 1) as usize;
-            let rows = self.store.read(&log, first - 1, count).await;
+            let rows = self.logs.store().read(&log, first - 1, count).await;
             for row in rows.map_err(storage)? {
                 if numbers.contains(&row.number) {
                     entries.insert(row.number, entry_of(&log, &row)?);
@@ -1080,6 +970,38 @@ fn wordless(
         },
         number: message.number,
         words: message.words,
+    }
+}
+
+/// Whose log one is, by its name.
+enum Of {
+    Talk(ConversationId),
+    Dot(Dot),
+}
+
+fn whose(log: &str) -> Option<Of> {
+    match log.strip_prefix(TALK) {
+        // Another name is no conversation's: not chat's log.
+        Some(id) => Some(Of::Talk(id.parse().ok()?)),
+        None => Some(Of::Dot(log.strip_prefix(DOT)?.parse().ok()?)),
+    }
+}
+
+impl Fold for Folded {
+    fn newest(&self, log: &str) -> Option<u64> {
+        match whose(log)? {
+            Of::Talk(id) if self.broken.contains_key(&id) => None,
+            Of::Talk(id) => Some(self.conversations.get(&id).map_or(0, Conversation::newest)),
+            Of::Dot(dot) => Some(self.marks.get(&dot).map_or(0, |marks| marks.newest)),
+        }
+    }
+
+    fn rows(&mut self, change: &Change, rows: &[Row]) {
+        match whose(&change.log) {
+            Some(Of::Talk(id)) => self.fold_talk(change, &id, rows),
+            Some(Of::Dot(dot)) => self.fold_marks(change, &dot, rows),
+            None => {}
+        }
     }
 }
 
