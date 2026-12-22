@@ -66,10 +66,11 @@ fn caller(claims: Vec<(&str, Value)>) -> Caller {
     }
 }
 
-/// `name` as the gateway says who they are: ana's agent, or a person at the
-/// app.
+/// `name` as the gateway says who they are: setup, ana's agent, or a person
+/// at the app.
 fn who(name: &str) -> Caller {
     match name {
+        "setup" => caller(vec![("service", text(name)), ("role", text("service"))]),
         "helper" => caller(vec![
             ("agent", text(name)),
             ("for", text("ana")),
@@ -575,9 +576,15 @@ async fn samples_are_what_chat_says() {
     let faults = CODES.map(|code| text(&Fault::new(code, "what is said to people").to_string()));
     home.keep("faults.cbor".into(), cbor(&Value::Array(faults.to_vec())));
     later(&mut home);
+    // bo was removed while the stream was heard.
+    let forget = Forget {
+        person: "bo".parse().unwrap(),
+        number: home.changes,
+    };
+    let _: BTreeMap<String, u8> = home.ask("setup", FORGET, "", &forget).await;
 
     let samples = home.samples;
-    for method in METHODS {
+    for method in METHODS.into_iter().chain([FORGET]) {
         let short = method.strip_prefix("chat.").unwrap();
         assert!(
             samples.contains_key(&format!("{short}.args.cbor")),

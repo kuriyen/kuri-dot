@@ -289,14 +289,19 @@ fn decode<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, AppError> {
 
 /// Refuses every caller but setup's client pairing.
 fn setup(caller: &Caller) -> Result<(), Fault> {
-    let refused = || {
-        Fault::new(
-            Code::NotSetup,
-            "the household is read and written by setup alone",
-        )
-    };
+    if is_setup(caller) {
+        return Ok(());
+    }
+    Err(Fault::new(
+        Code::NotSetup,
+        "the household is read and written by setup alone",
+    ))
+}
+
+/// Whether the claims are those of setup's client pairing.
+pub(crate) fn is_setup(caller: &Caller) -> bool {
     let Value::Map(claims) = &caller.claims else {
-        return Err(refused());
+        return false;
     };
     let text = |key: &str| -> Vec<&Value> {
         claims
@@ -308,11 +313,7 @@ fn setup(caller: &Caller) -> Result<(), Fault> {
     let is_setup = matches!(text("service")[..], [Value::Text(s)] if s == SETUP);
     // A service's claims name no person. Claims that name one as well came
     // from something that did not follow that rule, and are not trusted.
-    if is_setup && text("person").is_empty() {
-        Ok(())
-    } else {
-        Err(refused())
-    }
+    is_setup && text("person").is_empty()
 }
 
 fn now() -> u64 {

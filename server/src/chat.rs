@@ -11,9 +11,16 @@
 //! which may have changed since the gateway last heard. No name in a
 //! request's arguments is ever read as the caller.
 //!
-//! Every method is a member's, the ones that only show something included:
-//! a preview page runs changes nobody has agreed to yet, and may call what
-//! merely reads. It must not read what the home says to one another.
+//! Every method but one is a member's, the ones that only show something
+//! included: a preview page runs changes nobody has agreed to yet, and may
+//! call what merely reads. It must not read what the home says to one
+//! another. The one is [`FORGET`], which is setup's alone.
+//!
+//! **Who has chat.** Once the household says which services the home runs,
+//! chat is for those who were given it, as it says, and their agents.
+//! Whoever was not is not here, as if they were not in the household: they
+//! are named to nobody, and nothing is said to them. Before it says so of any
+//! service, as in a home set up by hand, everyone has it.
 //!
 //! **Whom.** Everyone in the household may reach everyone in it, its agents
 //! included, but for minors: they reach agents once an owner has said that
@@ -38,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use crate::files::Folder;
 use crate::follow::{self, Streams};
 use crate::household::{Display, Household, Name};
-use crate::service::Residents;
+use crate::service::{Residents, is_setup};
 use crate::transfer::{self, Transfers};
 
 /// The Kuri Link application chat is served as.
@@ -64,8 +71,12 @@ pub const FOLLOW: &str = "chat.follow";
 pub const UPLOAD: &str = "chat.upload";
 pub const DOWNLOAD: &str = "chat.download";
 
-/// Every method, each a member's: for whoever pairs a device to widen or
-/// narrow what it may call.
+/// Setup's, once a person may no longer use chat: takes [`Forget`], and
+/// answers with nothing, said as an empty map.
+pub const FORGET: &str = "chat.forget";
+
+/// Every member's method: for whoever pairs a device to widen or narrow what
+/// it may call.
 pub const METHODS: [&str; 17] = [
     PEOPLE, DIRECT, GROUP, ADD, REMOVE, GET, LIST, MESSAGES, SAY, EDIT, RECALL, REACT, READ,
     CHANGES, FOLLOW, UPLOAD, DOWNLOAD,
@@ -101,22 +112,51 @@ pub struct OneAgent {
     pub acts_for: Dot,
 }
 
-/// [`PEOPLE`] takes nothing, said as an empty map.
-#[derive(Deserialize)]
+/// [`FORGET`]: the change to the household numbered `number` took chat from
+/// `person`, or took them out of it.
+///
+/// They and their agents are taken out of every group, and whoever else the
+/// household has no longer; what they follow is closed. What they said stays,
+/// and their direct conversations: those are the others' as well.
+///
+/// Asked again for the same change, or an earlier one, it does nothing: it
+/// may arrive late, when they were given chat back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Forget {
+    pub person: Name,
+    pub number: u64,
+}
+
+/// [`PEOPLE`] takes nothing, and [`FORGET`] answers with it, said as an
+/// empty map.
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Nothing {}
+
+/// The log of the changes that `person` was forgotten for, each entry named
+/// by its number. It is among chat's own and is none of chat's.
+fn forgotten(person: &Name) -> String {
+    format!("forgotten/{person}")
+}
 
 /// What opening a stream comes to.
 type Opened = Result<OpenHandler, AppError>;
 
 /// Chat, served to the home.
-#[derive(Debug)]
 pub struct ChatService {
     chat: Arc<Chat>,
+    store: Arc<dyn Store>,
     files: Folder,
     residents: Residents,
     streams: Streams,
     transfers: Transfers,
+}
+
+impl std::fmt::Debug for ChatService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatService").finish_non_exhaustive()
+    }
 }
 
 impl ChatService {
@@ -136,7 +176,13 @@ impl ChatService {
     ) -> ChatService {
         let home = Arc::new(Home(residents.clone()));
         ChatService {
-            chat: Arc::new(Chat::new(store, Arc::new(files.clone()), home, clock)),
+            chat: Arc::new(Chat::new(
+                store.clone(),
+                Arc::new(files.clone()),
+                home,
+                clock,
+            )),
+            store,
             files,
             residents,
             streams: Streams::default(),
@@ -224,23 +270,56 @@ impl ChatService {
         };
         let dot: Dot = name.as_str().parse()?;
         // Neither passes for the other, whatever name the claims hold.
-        let of_it = move |h: &Household| {
-            let Ok(name) = name.as_str().parse::<Name>() else {
-                return false;
-            };
-            match &acts_for {
-                None => h.persons.contains_key(&name),
-                Some(person) => h
-                    .agents
-                    .get(&name)
-                    .is_some_and(|agent| agent.acts_for.as_str() == person.as_str()),
-            }
+        let asker = dot.clone();
+        let of_it = move |h: &Household| match (kind(h, &asker), &acts_for) {
+            (Some(Kind::Person { .. }), None) => true,
+            (Some(Kind::Agent), Some(person)) => h.agents.iter().any(|(name, agent)| {
+                name.as_str() == asker.as_str() && agent.acts_for.as_str() == person.as_str()
+            }),
+            _ => false,
         };
         match household(&self.residents, of_it).await {
             Ok(true) => Ok(dot),
             Ok(false) => Err(refused()),
             Err(e) => Err(Fault::new(Code::Storage, e.to_string())),
         }
+    }
+
+    async fn forget(&self, ask: Forget) -> Result<Nothing, Fault> {
+        let storage = |e: StoreError| Fault::new(Code::Storage, e.to_string());
+        let Forget { person, number } = ask;
+        let log = forgotten(&person);
+        let mut after = 0;
+        loop {
+            let rows = self.store.read(&log, after, 100).await.map_err(storage)?;
+            let Some(last) = rows.last() else { break };
+            after = last.number;
+            let done = |id: &str| id.parse().is_ok_and(|done: u64| done >= number);
+            if rows.iter().any(|row| done(&row.id)) {
+                return Ok(Nothing {});
+            }
+        }
+        // Someone removed took their agents with them, and the household no
+        // longer says whose those were: whoever it has no longer goes. Not
+        // whoever has no chat, who may be about to be given it.
+        let there = self.chat.in_groups().await?;
+        let theirs = move |h: &Household| {
+            let leaves = |dot: &Dot| match dot.as_str().parse::<Name>() {
+                Ok(name) if name == person => true,
+                Ok(name) => match h.agents.get(&name) {
+                    Some(agent) => agent.acts_for == person,
+                    None => !h.persons.contains_key(&name),
+                },
+                Err(_) => true,
+            };
+            there.into_iter().filter(leaves).collect::<Vec<Dot>>()
+        };
+        let leaving = household(&self.residents, theirs).await.map_err(storage)?;
+        self.chat.leave(&leaving).await?;
+        self.streams.wake();
+        // Last, so that one that failed halfway is done again.
+        let written = self.store.append(&log, &number.to_string(), "{}").await;
+        written.map(|_| Nothing {}).map_err(storage)
     }
 
     async fn people(&self, me: &Dot) -> Result<People, Fault> {
@@ -260,6 +339,9 @@ impl Service for ChatService {
     ) -> BoxFuture<'static, Result<Value, AppError>> {
         Box::pin(async move {
             // Who asks is checked before what they sent is read.
+            if method == FORGET && is_setup(&caller) {
+                return answer(self.forget(decode(args)?).await);
+            }
             let me = &self.who(&caller).await.map_err(failed)?;
             let chat = &self.chat;
             match method.as_str() {
@@ -303,7 +385,8 @@ impl Service for ChatService {
     }
 
     fn method_names(&self) -> Vec<String> {
-        METHODS.map(str::to_owned).into()
+        let all = METHODS.into_iter().chain([FORGET]);
+        all.map(str::to_owned).collect()
     }
 }
 
@@ -332,14 +415,24 @@ enum Kind {
     Agent,
 }
 
-/// What `dot` is now; none if the household has them no longer, or never
-/// had.
+/// What `dot` is now; none if the household has them no longer or never had,
+/// or they have no chat.
 fn kind(household: &Household, dot: &Dot) -> Option<Kind> {
     let name: Name = dot.as_str().parse().ok()?;
-    let person = household.persons.get(&name).map(|member| Kind::Person {
-        reaches_agents: member.reaches_agents,
-    });
-    person.or_else(|| household.agents.get(&name).map(|_| Kind::Agent))
+    if let Some(member) = household.persons.get(&name) {
+        return has_chat(household, &name).then_some(Kind::Person {
+            reaches_agents: member.reaches_agents,
+        });
+    }
+    let agent = household.agents.get(&name)?;
+    has_chat(household, &agent.acts_for).then_some(Kind::Agent)
+}
+
+/// Whether `person` may use chat. Everyone may where the household has not
+/// been told of any service.
+fn has_chat(household: &Household, person: &Name) -> bool {
+    let chat: Name = APP.parse().expect("a service's name");
+    household.services.is_empty() || household.uses(person, &chat)
 }
 
 /// Whether two that are both here are kept from one another.
@@ -399,7 +492,7 @@ fn people(household: &Household, me: &Dot) -> Result<People, Fault> {
         };
         if person.dot == *me {
             asker = Some(person);
-        } else if !kept_apart(mine, theirs) {
+        } else if has_chat(household, name) && !kept_apart(mine, theirs) {
             people.push(person);
         }
     }
@@ -407,7 +500,7 @@ fn people(household: &Household, me: &Dot) -> Result<People, Fault> {
         let OnePerson { dot, display } = one(name, &agent.display)?;
         if dot == *me {
             asker = Some(OnePerson { dot, display });
-        } else if !kept_apart(mine, Kind::Agent) {
+        } else if has_chat(household, &agent.acts_for) && !kept_apart(mine, Kind::Agent) {
             agents.push(OneAgent {
                 dot,
                 display,
@@ -1151,6 +1244,256 @@ mod tests {
         panic!("the agent's stream did not end with it");
     }
 
+    impl Home {
+        fn adult(&self, person: &str) {
+            self.change(Change::AddPerson {
+                person: person.parse().unwrap(),
+                minor: false,
+                owner: false,
+            });
+        }
+
+        fn runs(&self, service: &str) {
+            let service = service.parse().unwrap();
+            self.change(Change::AddService { service });
+        }
+
+        fn grant(&self, person: &str) {
+            self.change(Change::Grant {
+                person: person.parse().unwrap(),
+                service: APP.parse().unwrap(),
+            });
+        }
+
+        fn revoke(&self, person: &str) {
+            self.change(Change::Revoke {
+                person: person.parse().unwrap(),
+                service: APP.parse().unwrap(),
+            });
+        }
+
+        /// ana's group with `members`.
+        async fn group(&self, members: &[&str]) -> ConversationId {
+            let group = api::Group {
+                id: "g".parse().unwrap(),
+                name: "g".into(),
+                description: String::new(),
+                members: members.iter().map(|m| m.parse().unwrap()).collect(),
+            };
+            let made = self.ask(device("ana", "app"), GROUP, &group).await;
+            from_value::<api::ConversationView>(made.unwrap())
+                .unwrap()
+                .id
+        }
+
+        async fn add(&self, to: &ConversationId, id: &str, member: &str) {
+            let add = api::Add {
+                conversation: to.clone(),
+                id: id.parse().unwrap(),
+                members: vec![member.parse().unwrap()],
+            };
+            self.ask(device("ana", "app"), ADD, &add).await.unwrap();
+        }
+
+        /// Who is in ana's conversation, by name.
+        async fn members(&self, conversation: &ConversationId) -> Vec<String> {
+            let conversation = conversation.clone();
+            let get = api::Get { conversation };
+            let got = self.ask(device("ana", "app"), GET, &get).await.unwrap();
+            let got: api::ConversationView = from_value(got).unwrap();
+            let names = got.members.iter().map(|dot| dot.as_str().to_owned());
+            names.collect()
+        }
+
+        /// Whom ana may reach, people and agents, by name.
+        async fn reached(&self) -> Vec<String> {
+            let none = Value::Map(vec![]);
+            let asked = self
+                .chat
+                .clone()
+                .call(device("ana", "app"), PEOPLE.into(), none);
+            let seen: People = from_value(asked.await.unwrap()).unwrap();
+            let people = seen.people.into_iter().map(|p| p.dot);
+            let both = people.chain(seen.agents.into_iter().map(|a| a.dot));
+            both.map(|dot| dot.as_str().to_owned()).collect()
+        }
+
+        async fn forget(&self, person: &str, number: u64) -> Result<Value, AppError> {
+            let setup = caller(vec![("service", text("setup")), ("role", text("service"))]);
+            let person = person.parse().unwrap();
+            self.ask(setup, FORGET, &Forget { person, number }).await
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_is_for_those_who_were_given_it() {
+        let home = Home::new();
+        let list = api::List::default();
+        home.adult("cy");
+        home.change(Change::AddAgent {
+            agent: "helper".parse().unwrap(),
+            acts_for: "cy".parse().unwrap(),
+        });
+        let direct = home.direct().await;
+        assert_eq!(home.reached().await, ["bo", "cy", "helper"]);
+
+        // The home runs services, and chat is none of them: nobody's.
+        home.runs("library");
+        let ana = home.ask(device("ana", "app"), LIST, &list).await;
+        assert_eq!(code(ana), Code::NotMember);
+
+        // An owner has it, and those who were given it with their agents.
+        home.runs("chat");
+        assert!(home.reached().await.is_empty());
+        for asker in [
+            device("bo", "app"),
+            device("cy", "page"),
+            agent("helper", "cy"),
+        ] {
+            let refused = home.ask(asker, LIST, &list).await;
+            assert_eq!(code(refused), Code::NotMember);
+        }
+        // The conversation with bo is there, and nothing is said in it.
+        for other in ["cy", "helper"] {
+            let refused = home.ask(device("ana", "app"), DIRECT, &with(other)).await;
+            assert_eq!(code(refused), Code::Unreachable, "{other}");
+        }
+        let say = api::Say {
+            conversation: direct,
+            id: "m".parse().unwrap(),
+            blocks: vec![kuri_dot_chat::Block::MentionAll {}],
+            reply_to: None,
+        };
+        let refused = home.ask(device("ana", "app"), SAY, &say).await;
+        assert_eq!(code(refused), Code::Unreachable);
+
+        home.grant("cy");
+        assert_eq!(home.reached().await, ["cy", "helper"]);
+        home.ask(agent("helper", "cy"), LIST, &list).await.unwrap();
+        home.grant("bo");
+        home.ask(device("ana", "app"), SAY, &say).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn setup_has_someone_forgotten_once_for_each_change() {
+        let home = Home::new();
+        for person in ["cy", "di"] {
+            home.adult(person);
+        }
+        home.change(Change::AddAgent {
+            agent: "helper".parse().unwrap(),
+            acts_for: "cy".parse().unwrap(),
+        });
+        let group = home.group(&["cy", "di", "helper"]).await;
+        // di is about to be given chat, and is not taken for gone.
+        home.runs("chat");
+        home.grant("cy");
+        home.revoke("cy");
+        assert_eq!(home.members(&group).await, ["ana", "cy", "di", "helper"]);
+        home.forget("cy", 7).await.unwrap();
+        assert_eq!(home.members(&group).await, ["ana", "di"]);
+
+        // Given it back and added, they stay when the same is asked late,
+        // or something earlier.
+        home.grant("cy");
+        home.add(&group, "a1", "cy").await;
+        for number in [7, 3] {
+            home.forget("cy", number).await.unwrap();
+        }
+        assert_eq!(home.members(&group).await, ["ana", "cy", "di"]);
+        home.forget("cy", 9).await.unwrap();
+        assert_eq!(home.members(&group).await, ["ana", "di"]);
+    }
+
+    #[tokio::test]
+    async fn someone_removed_is_forgotten_with_their_agents() {
+        let home = Home::new();
+        home.adult("cy");
+        home.change(Change::AddAgent {
+            agent: "helper".parse().unwrap(),
+            acts_for: "cy".parse().unwrap(),
+        });
+        let group = home.group(&["cy", "helper"]).await;
+        home.change(Change::RemovePerson {
+            person: "cy".parse().unwrap(),
+        });
+        home.forget("cy", 5).await.unwrap();
+        assert_eq!(home.members(&group).await, ["ana"]);
+        // Someone there never was is forgotten as well.
+        home.forget("nobody", 6).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_setup_has_someone_forgotten() {
+        let home = Home::new();
+        let forget = Forget {
+            person: "bo".parse().unwrap(),
+            number: 1,
+        };
+        for refused in [
+            device("ana", "app"),
+            device("ana", "setup"),
+            agent("setup", "ana"),
+            caller(vec![
+                ("service", text("library")),
+                ("role", text("service")),
+            ]),
+            caller(vec![
+                ("service", text("setup")),
+                ("person", text("ana")),
+                ("role", text("app")),
+            ]),
+        ] {
+            let answer = home.ask(refused.clone(), FORGET, &forget).await;
+            assert!(answer.is_err(), "{refused:?}");
+        }
+        // Nothing was done, or written as done.
+        let group = home.group(&["bo"]).await;
+        home.forget("bo", 1).await.unwrap();
+        assert_eq!(home.members(&group).await, ["ana"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn whoever_is_forgotten_hears_no_more_at_once() {
+        let home = Home::new();
+        home.runs("chat");
+        home.grant("bo");
+        let mut bo = home.follow(device("bo", "app"), None, ROOM).await.unwrap();
+        let mut ana = home.follow(device("ana", "app"), None, ROOM).await.unwrap();
+        bo.ready().await;
+        ana.ready().await;
+        let start = tokio::time::Instant::now();
+        home.revoke("bo");
+        home.forget("bo", 4).await.unwrap();
+        assert_eq!(bo.ends().await, Code::NotMember);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        // The others go on.
+        assert_eq!(ana.next().await, Some(Event::Heartbeat {}));
+        assert_eq!(start.elapsed(), follow::HEARTBEAT);
+    }
+
+    /// A helper is paired as an agent, and is no one here.
+    #[tokio::test]
+    async fn a_helper_has_no_place_in_chat() {
+        let home = Home::new();
+        let ticket = "T1".parse().unwrap();
+        home.change(Change::IssueTicket {
+            ticket,
+            person: "ana".parse().unwrap(),
+            role: crate::household::Role::Agent,
+            agent: Some("tinker".parse().unwrap()),
+            expires: 600,
+        });
+        home.change(Change::PairDevice {
+            device: NodeKey::from_bytes(&[7; 32]).public().into(),
+            ticket: "T1".parse().unwrap(),
+        });
+        let list = api::List::default();
+        let refused = home.ask(agent("tinker", "ana"), LIST, &list).await;
+        assert_eq!(code(refused), Code::NotMember);
+        assert_eq!(home.reached().await, ["bo"]);
+    }
+
     #[tokio::test]
     async fn what_does_not_read_is_told_apart() {
         let home = Home::new();
@@ -1170,7 +1513,8 @@ mod tests {
             ask("chat.nothing", map("with", "bo")).await,
             Err(AppError::NoSuchMethod(_))
         ));
-        assert_eq!(home.chat.method_names(), METHODS);
+        let all: Vec<&str> = METHODS.into_iter().chain([FORGET]).collect();
+        assert_eq!(home.chat.method_names(), all);
     }
 
     /// A message of ana's that is one file.

@@ -619,6 +619,13 @@ impl Household {
         Ok(())
     }
 
+    /// Whether `person` may use `service`: an owner every one the home runs,
+    /// anyone else those they were given.
+    pub fn uses(&self, person: &Name, service: &Name) -> bool {
+        let given = |member: &Member| member.owner || member.services.contains(service);
+        self.services.contains(service) && self.persons.get(person).is_some_and(given)
+    }
+
     fn person(&self, person: &Name) -> Result<&Member, Fault> {
         self.persons.get(person).ok_or_else(|| nobody(person))
     }

@@ -106,6 +106,13 @@ its page: a request whose claims name a person, the role `app` or `page`, and
 the household, which must still have them. A preview page may call nothing
 here, not even what only reads.
 
+Once the household says which services the home runs, chat is one of them,
+under the name `chat`: owners have it, and those who were given it, and the
+agents of both. To the others whoever has not is not there. They are not
+named, nobody adds them or says anything to them, and what was said before is
+still there to read. Until the household names a service, as in a home set up
+by hand, everyone has it.
+
 An agent is a program paired with the gateway as one (`pair agent NAME
 --person WHO --app chat`), on any machine, and the household must have it as
 that person's. It talks as itself: it sees only the conversations it is in,
@@ -125,6 +132,14 @@ and none of its person's.
 | `chat.changes` | the messages said, edited, recalled or reacted to in a conversation since a place in it |
 | `chat.follow` | opened, not called: tells which conversations change, as they do |
 | `chat.upload`, `chat.download` | opened, not called: sends a file to a conversation; fetches one a message has |
+| `chat.forget` | setup's alone: someone may no longer use chat, by the change numbered `number` |
+
+`chat.forget` takes `person` and `number`, and answers with an empty map. It
+takes the person and their agents out of every group, and with them whoever
+the household has no longer, and ends what they follow. What they said stays,
+and so do their direct conversations: those are the others' as well. Given
+chat back, they are in a group again once someone adds them. Asked again for
+the same change or an earlier one, it does nothing.
 
 ### Files
 

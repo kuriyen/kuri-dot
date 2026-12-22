@@ -57,8 +57,9 @@ struct Open {
 struct Stream {
     number: u64,
     of: Dot,
-    /// Dropped to close the stream.
-    _open: watch::Sender<()>,
+    /// Told to ask again whether its asker is let in, and dropped to close
+    /// the stream.
+    open: watch::Sender<()>,
 }
 
 /// A stream's place among those open, given up when it is dropped.
@@ -102,12 +103,22 @@ impl Streams {
         open.streams.push(Stream {
             number,
             of: of.clone(),
-            _open: sender,
+            open: sender,
         });
         Place {
             number,
             streams: self.clone(),
             open: receiver,
+        }
+    }
+}
+
+impl Streams {
+    /// Has every stream ask now whether its asker is still let in: one whose
+    /// is not ends.
+    pub fn wake(&self) {
+        for stream in &self.lock().streams {
+            stream.open.send_replace(());
         }
     }
 }
@@ -198,7 +209,8 @@ where
             tokio::select! {
                 biased;
                 () = sleep_until(start + LIFE) => return Ok(()),
-                () = out.place.taken() => return Err(closed().into()),
+                // Woken, or closed.
+                woken = out.place.open.changed() => woken.map_err(|_| closed())?,
                 () = std::future::ready(()), if updates.more => {}
                 changed = chat.changed(&updates.after) => changed?,
                 // Then looks for itself too: another process may have
