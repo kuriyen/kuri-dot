@@ -20,9 +20,9 @@ pub enum Code {
     BadName,
     /// No such person, device, service or ticket in the household now.
     NotFound,
-    /// The name was given to a person or an agent once already. A name is
-    /// never given twice, so a new person can never inherit what an old one
-    /// left.
+    /// The name was given to a person or an agent once already, or a helper
+    /// has it. A name is never given twice, so a new person can never inherit
+    /// what an old one left.
     NameUsed,
     /// The device, service, ticket or grant is there already.
     Conflict,
@@ -35,7 +35,8 @@ pub enum Code {
     /// minor.
     MinorOwner,
     /// An agent is an adult's: a minor cannot be given one, nor whoever has
-    /// one be made a minor.
+    /// one be made a minor. Nor has a minor a helper before they may reach
+    /// agents.
     MinorAgent,
     /// A write named a number that is no longer the newest; the detail
     /// names the newest.

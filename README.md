@@ -34,6 +34,12 @@ household reads the same to whoever folds it:
 - An agent is one adult's, and shares the names with the people: a name
   given to either is never given again. It goes with its person. A minor may
   not reach agents until an owner says so.
+- A program that acts for someone is paired from a ticket with the role
+  `agent` and a name: as an agent of theirs, or, under a name the household
+  never gave, as a helper. A helper is no one here and has no place in chat,
+  and each person may have one of the same name. No one is given a name while
+  it is a helper's, so none becomes an agent without being paired again. A
+  minor has helpers only while they may reach agents.
 - What someone is called (`display`) may change, and two may be called the
   same. An account outside the home is at most one person's.
 - An owner is an adult. Once there is anyone, there is an owner: the first
@@ -41,7 +47,10 @@ household reads the same to whoever folds it:
 - A device is paired from a ticket written first, for one person and one
   role, and the ticket pairs one device.
 - Removing a person takes their agents, their devices, their tickets and
-  what they were given; their name stays used.
+  what they were given; their name stays used. Removing an agent takes what
+  is paired as it, and taking a minor's leave to reach agents back takes
+  their helpers: a device may be gone from `household.state` without a change
+  that names it.
 
 Only the home's setup service reads and writes it: a request whose claims
 are the service `setup`'s and name no person. Every device, a person's

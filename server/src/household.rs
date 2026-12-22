@@ -10,7 +10,7 @@
 //! Every rule a change is checked against is here, so the same household is
 //! the same whoever folds it:
 //! - A name once given to a person or an agent is never given again to
-//!   either.
+//!   either, nor to a helper.
 //! - A person is a minor until said otherwise, and every change says it: a
 //!   person added names `minor` and `owner` both, with no default.
 //! - An owner is an adult.
@@ -20,13 +20,17 @@
 //! - A device is paired from a ticket written here first, for one person and
 //!   one role, and the ticket pairs only that one device.
 //! - An agent is one person's, an adult's, and is no person: nothing is
-//!   given to it, and no device is paired as it. A minor may not reach
-//!   agents until an owner says so.
+//!   given to it. A minor may not reach agents until an owner says so.
+//! - A program that acts for someone is paired as an agent: as one of theirs
+//!   above, or as a helper, which is no one here. A helper's name says which
+//!   of its person's it is and no more, so each person may have one of the
+//!   same name. Neither becomes the other without being paired again. A minor
+//!   has helpers only while they may reach agents.
 //! - A person has at most one account outside the home, and an account is at
 //!   most one person's.
 //! - Removing a person takes their agents, their devices, their tickets and
-//!   what they were given with them; removing a service takes it from
-//!   everyone.
+//!   what they were given with them, and removing an agent takes its own;
+//!   removing a service takes it from everyone.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -221,6 +225,8 @@ pub enum Role {
     Page,
     /// The preview page.
     Preview,
+    /// A program that acts for its person, under a name of its own.
+    Agent,
 }
 
 /// One change to the household, as setup writes it.
@@ -236,7 +242,8 @@ pub enum Change {
     /// A person is removed, with their agents, their devices, their tickets
     /// not yet used and the services they were given. The names stay used.
     RemovePerson { person: Name },
-    /// A person is said to be under age, or not.
+    /// A person is said to be under age, or not. Their helpers are unpaired
+    /// when they are.
     SetMinor { person: Name, minor: bool },
     /// A person is made an owner, or stops being one.
     SetOwner { person: Name, owner: bool },
@@ -260,9 +267,11 @@ pub enum Change {
         #[serde(rename = "for")]
         acts_for: Name,
     },
-    /// An agent is removed. Its name stays used.
+    /// An agent is removed, with what is paired as it and its tickets not
+    /// yet used. Its name stays used.
     RemoveAgent { agent: Name },
-    /// A minor may reach agents, or may not, as before anyone said so.
+    /// A minor may reach agents, or may not, as before anyone said so: their
+    /// helpers are unpaired then.
     SetAgents { person: Name, allowed: bool },
     /// The gateway issued a ticket that pairs one device for this person and
     /// role, good until `expires` (Unix seconds). Whether it is redeemed in
@@ -271,6 +280,10 @@ pub enum Change {
         ticket: TicketId,
         person: Name,
         role: Role,
+        /// For [`Role::Agent`], and for no other: the agent of the person's
+        /// it pairs, or the helper.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<Name>,
         expires: u64,
     },
     /// A ticket not yet redeemed is withdrawn.
@@ -324,8 +337,12 @@ pub struct Agent {
 /// A paired device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Paired {
+    /// Whose it is; of an agent or a helper, whom it acts for.
     pub person: Name,
     pub role: Role,
+    /// The agent or the helper it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Name>,
 }
 
 /// A ticket issued and not yet redeemed or withdrawn.
@@ -333,6 +350,8 @@ pub struct Paired {
 pub struct Ticket {
     pub person: Name,
     pub role: Role,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Name>,
     pub expires: u64,
 }
 
@@ -409,6 +428,9 @@ impl Household {
                 let member = self.member(person);
                 member.minor = *minor;
                 member.reaches_agents = !minor;
+                if *minor {
+                    self.unpair_agents(|whose, _| whose == person);
+                }
             }
             Change::SetOwner { person, owner } => {
                 let member = self.person(person)?;
@@ -467,6 +489,8 @@ impl Household {
                 if self.agents.remove(agent).is_none() {
                     return Err(Fault::new(Code::NotFound, format!("no agent {agent}")));
                 }
+                // No helper has the name of an agent there is.
+                self.unpair_agents(|_, name| name == agent);
             }
             Change::SetAgents { person, allowed } => {
                 let member = self.person(person)?;
@@ -480,14 +504,34 @@ impl Household {
                     ));
                 }
                 self.member(person).reaches_agents = *allowed;
+                if !allowed {
+                    self.unpair_agents(|whose, _| whose == person);
+                }
             }
             Change::IssueTicket {
                 ticket,
                 person,
                 role,
+                agent,
                 expires,
             } => {
                 self.person(person)?;
+                match (role, agent) {
+                    (Role::Agent, Some(agent)) => self.acts_for(agent, person)?,
+                    (Role::Agent, None) => {
+                        return Err(Fault::new(
+                            Code::BadName,
+                            "an agent's ticket says which agent it is for",
+                        ));
+                    }
+                    (_, Some(agent)) => {
+                        return Err(Fault::new(
+                            Code::BadName,
+                            format!("the ticket is a device's, and is not for an agent, {agent}"),
+                        ));
+                    }
+                    (_, None) => {}
+                }
                 if self.tickets.contains_key(ticket) {
                     return Err(Fault::new(
                         Code::Conflict,
@@ -499,6 +543,7 @@ impl Household {
                     Ticket {
                         person: person.clone(),
                         role: *role,
+                        agent: agent.clone(),
                         expires: *expires,
                     },
                 );
@@ -515,8 +560,18 @@ impl Household {
                         format!("device {device} is paired already"),
                     ));
                 }
-                let Ticket { person, role, .. } = self.tickets.remove(ticket).expect("checked");
-                self.devices.insert(device.clone(), Paired { person, role });
+                let Ticket {
+                    person,
+                    role,
+                    agent,
+                    expires: _,
+                } = self.tickets.remove(ticket).expect("checked");
+                let paired = Paired {
+                    person,
+                    role,
+                    agent,
+                };
+                self.devices.insert(device.clone(), paired);
             }
             Change::RemoveDevice { device } => {
                 if self.devices.remove(device).is_none() {
@@ -575,7 +630,56 @@ impl Household {
                 format!("{name} was given to someone already"),
             ));
         }
+        // Whoever were given it, the helper would pass for them.
+        if let Some((person, _)) = self.paired_agents().find(|(_, agent)| *agent == name) {
+            return Err(Fault::new(
+                Code::NameUsed,
+                format!("{name} is a helper of {person}'s"),
+            ));
+        }
         Ok(())
+    }
+
+    /// Whether something may be paired as `agent`, acting for `person`: an
+    /// agent of theirs, or a helper.
+    fn acts_for(&self, agent: &Name, person: &Name) -> Result<(), Fault> {
+        if !self.person(person)?.reaches_agents {
+            return Err(Fault::new(
+                Code::MinorAgent,
+                format!("{person} is a minor who may not reach agents: none acts for them"),
+            ));
+        }
+        match self.agents.get(agent) {
+            Some(theirs) if theirs.acts_for == *person => Ok(()),
+            Some(_) => Err(Fault::new(
+                Code::NotFound,
+                format!("{person} has no agent {agent}"),
+            )),
+            None if self.used.contains(agent) => Err(Fault::new(
+                Code::NameUsed,
+                format!("{agent} was given to someone already"),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// What is paired as an agent or a helper, or has a ticket to be: whom it
+    /// acts for, and its name.
+    fn paired_agents(&self) -> impl Iterator<Item = (&Name, &Name)> {
+        let devices = self.devices.values().map(|d| (&d.person, &d.agent));
+        let tickets = self.tickets.values().map(|t| (&t.person, &t.agent));
+        let both = devices.chain(tickets);
+        both.filter_map(|(person, agent)| Some((person, agent.as_ref()?)))
+    }
+
+    /// Unpairs the agents and the helpers `which` holds of, given whom each
+    /// acts for and its name, and withdraws their tickets.
+    fn unpair_agents(&mut self, which: impl Fn(&Name, &Name) -> bool) {
+        let stays = |person: &Name, agent: &Option<Name>| {
+            agent.as_ref().is_none_or(|agent| !which(person, agent))
+        };
+        self.devices.retain(|_, d| stays(&d.person, &d.agent));
+        self.tickets.retain(|_, t| stays(&t.person, &t.agent));
     }
 
     fn member(&mut self, person: &Name) -> &mut Member {
@@ -754,6 +858,7 @@ mod tests {
             ticket: t("T1"),
             person: n("bo"),
             role: Role::App,
+            agent: None,
             expires: 600,
         })
         .unwrap();
@@ -762,7 +867,8 @@ mod tests {
             h.devices[&device(1)],
             Paired {
                 person: n("bo"),
-                role: Role::App
+                role: Role::App,
+                agent: None,
             }
         );
         assert!(h.tickets.is_empty());
@@ -777,6 +883,7 @@ mod tests {
                 ticket: t(ticket),
                 person: n(person),
                 role: Role::App,
+                agent: None,
                 expires: 600,
             })
             .unwrap();
@@ -793,6 +900,7 @@ mod tests {
             ticket: t("T4"),
             person: n("bo"),
             role: Role::App,
+            agent: None,
             expires: 600,
         };
         assert_eq!(refused(&mut h, ticket_for_bo), Code::NotFound);
@@ -825,6 +933,7 @@ mod tests {
             ticket: t(id),
             person: n(person),
             role,
+            agent: None,
             expires: 600,
         })
         .unwrap();
@@ -841,6 +950,7 @@ mod tests {
                     ticket: t("T1"),
                     person: n("ana"),
                     role: Role::App,
+                    agent: None,
                     expires: 600
                 }
             ),
@@ -965,6 +1075,7 @@ mod tests {
             ticket: t("T1"),
             person: n("helper"),
             role: Role::App,
+            agent: None,
             expires: 600,
         };
         assert_eq!(refused(&mut h, pair), Code::NotFound);
@@ -1058,6 +1169,138 @@ mod tests {
         for bad in ["", " a", "a ", "a\nb", "a\u{202e}b", &long] {
             assert!(bad.parse::<Display>().is_err(), "{bad:?}");
         }
+    }
+
+    fn as_agent(id: &str, person: &str, agent: Option<&str>, role: Role) -> Change {
+        Change::IssueTicket {
+            ticket: t(id),
+            person: n(person),
+            role,
+            agent: agent.map(n),
+            expires: 600,
+        }
+    }
+
+    /// `agent` paired for `person`, as the device of `seed`.
+    fn paired(h: &mut Household, seed: u8, person: &str, agent: &str) {
+        let id = format!("T{seed}");
+        let issue = as_agent(&id, person, Some(agent), Role::Agent);
+        h.apply(&issue).unwrap();
+        h.apply(&Change::PairDevice {
+            device: device(seed),
+            ticket: t(&id),
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn each_person_has_a_helper_of_the_same_name() {
+        let mut h = home();
+        h.apply(&add("cy", false, false)).unwrap();
+        paired(&mut h, 1, "ana", "tinker");
+        paired(&mut h, 2, "cy", "tinker");
+        let of = |h: &Household, seed| h.devices[&device(seed)].clone();
+        assert_eq!(of(&h, 1).person, n("ana"));
+        assert_eq!(of(&h, 2).person, n("cy"));
+        assert_eq!(of(&h, 2).agent, Some(n("tinker")));
+        // A helper is no one here, and its name is not used up.
+        assert!(h.agents.is_empty() && !h.used.contains(&n("tinker")));
+        // One goes with its person, a ticket for one too; the other stays.
+        h.apply(&as_agent("T3", "cy", Some("tinker"), Role::Agent))
+            .unwrap();
+        h.apply(&Change::RemovePerson { person: n("cy") }).unwrap();
+        assert_eq!(h.devices.keys().collect::<Vec<_>>(), [&device(1)]);
+        assert!(h.tickets.is_empty());
+    }
+
+    #[test]
+    fn what_is_paired_as_an_agent_is_that_persons_and_goes_with_it() {
+        let mut h = home();
+        h.apply(&add("cy", false, false)).unwrap();
+        h.apply(&agent("scribe", "ana")).unwrap();
+        // Not as someone else's, nor as a person.
+        let as_scribe = |person: &str| as_agent("T9", person, Some("scribe"), Role::Agent);
+        assert_eq!(refused(&mut h, as_scribe("cy")), Code::NotFound);
+        let as_cy = as_agent("T9", "ana", Some("cy"), Role::Agent);
+        assert_eq!(refused(&mut h, as_cy), Code::NameUsed);
+        paired(&mut h, 1, "ana", "scribe");
+        paired(&mut h, 2, "ana", "tinker");
+        ticket(&mut h, "T3", "ana", Role::App);
+        h.apply(&as_scribe("ana")).unwrap();
+        h.apply(&Change::RemoveAgent { agent: n("scribe") })
+            .unwrap();
+        assert_eq!(h.devices.keys().collect::<Vec<_>>(), [&device(2)]);
+        assert_eq!(h.tickets.keys().collect::<Vec<_>>(), [&t("T3")]);
+        // Nor does a helper pass for one there was.
+        assert_eq!(refused(&mut h, as_scribe("ana")), Code::NameUsed);
+    }
+
+    #[test]
+    fn a_helper_becomes_no_one_by_its_name() {
+        let mut h = home();
+        paired(&mut h, 1, "ana", "tinker");
+        h.apply(&as_agent("T2", "ana", Some("sweep"), Role::Agent))
+            .unwrap();
+        for name in ["tinker", "sweep"] {
+            assert_eq!(refused(&mut h, add(name, false, false)), Code::NameUsed);
+            assert_eq!(refused(&mut h, agent(name, "ana")), Code::NameUsed);
+        }
+        h.apply(&Change::RemoveDevice { device: device(1) })
+            .unwrap();
+        h.apply(&agent("tinker", "ana")).unwrap();
+    }
+
+    #[test]
+    fn a_minor_has_helpers_while_they_may_reach_agents() {
+        let mut h = home();
+        let ask = as_agent("T1", "bo", Some("tinker"), Role::Agent);
+        assert_eq!(refused(&mut h, ask), Code::MinorAgent);
+        let allow = |allowed: bool| Change::SetAgents {
+            person: n("bo"),
+            allowed,
+        };
+        let minor = |minor: bool| Change::SetMinor {
+            person: n("bo"),
+            minor,
+        };
+        for (yes, no) in [(allow(true), allow(false)), (minor(false), minor(true))] {
+            h.apply(&yes).unwrap();
+            paired(&mut h, 1, "bo", "tinker");
+            paired(&mut h, 2, "ana", "tinker");
+            ticket(&mut h, "T3", "bo", Role::App);
+            h.apply(&as_agent("T4", "bo", Some("tinker"), Role::Agent))
+                .unwrap();
+            h.apply(&no).unwrap();
+            assert_eq!(h.devices.keys().collect::<Vec<_>>(), [&device(2)]);
+            assert_eq!(h.tickets.keys().collect::<Vec<_>>(), [&t("T3")]);
+            h.apply(&Change::RemoveDevice { device: device(2) })
+                .unwrap();
+            h.apply(&Change::WithdrawTicket { ticket: t("T3") })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_ticket_names_an_agent_if_it_is_for_one() {
+        let mut h = home();
+        for (agent, role) in [
+            (None, Role::Agent),
+            (Some("tinker"), Role::App),
+            (Some("tinker"), Role::Page),
+        ] {
+            let ask = as_agent("T1", "ana", agent, role);
+            assert_eq!(refused(&mut h, ask), Code::BadName);
+        }
+        let json = r#"{"change":"issue_ticket","ticket":"T1","person":"ana","role":"agent","agent":"tinker","expires":600}"#;
+        let change: Change = serde_json::from_str(json).unwrap();
+        assert_eq!(change, as_agent("T1", "ana", Some("tinker"), Role::Agent));
+        assert_eq!(serde_json::to_string(&change).unwrap(), json);
+        h.apply(&change).unwrap();
+        // One for a device says nothing of agents, as before there were any.
+        ticket(&mut h, "T2", "ana", Role::App);
+        let tickets = serde_json::to_value(&h.tickets).unwrap();
+        assert_eq!(tickets["T1"]["agent"], "tinker");
+        assert_eq!(tickets["T2"].get("agent"), None);
     }
 
     #[test]
