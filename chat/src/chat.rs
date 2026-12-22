@@ -10,14 +10,14 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::api::{
-    Add, ConversationView, Conversations, Cursor, Direct, Edit, Get, Group, Kind, List,
-    MessagePage, MessageView, Messages, Read, Recall, Say,
+    Add, Changed, Changes, ConversationView, Conversations, Cursor, Direct, Edit, Get, Group, Kind,
+    List, MessagePage, MessageView, Messages, Read, Recall, Say,
 };
 use crate::conversation::{Conversation, Message, Page, Written};
 use crate::entry::{Entry, Fact};
 use crate::fault::{Code, Fault};
 use crate::id::{ConversationId, Dot, MessageId};
-use crate::store::{Row, Store, StoreError};
+use crate::store::{Change, Row, Store, StoreError};
 
 /// The most messages, or conversations, in one answer, and how many if the
 /// asker does not say.
@@ -75,6 +75,8 @@ struct Folded {
     /// The store's newest change folded.
     change: u64,
     conversations: HashMap<ConversationId, Conversation>,
+    /// Each conversation's latest change.
+    changed: HashMap<ConversationId, u64>,
     /// Which conversations a dot is in.
     of: HashMap<Dot, BTreeSet<ConversationId>>,
     marks: HashMap<Dot, Marks>,
@@ -84,7 +86,28 @@ struct Folded {
 #[derive(Default)]
 struct Marks {
     newest: u64,
-    read: BTreeMap<ConversationId, u64>,
+    read: BTreeMap<ConversationId, ReadTo>,
+}
+
+#[derive(Default)]
+struct ReadTo {
+    number: u64,
+    /// The change it was folded at. The store tells only a log's latest, so
+    /// after a start this may be later than the mark's own, never earlier:
+    /// what it tells of is told again, and nothing is missed.
+    change: u64,
+}
+
+/// Conversations that changed, for whoever follows them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Updates {
+    /// Each as it is now, the one that changed first coming first, with the
+    /// cursor to go on after it.
+    pub conversations: Vec<(ConversationView, Cursor)>,
+    /// Where to go on after all of these.
+    pub after: Cursor,
+    /// Whether there are more after these already.
+    pub more: bool,
 }
 
 /// An entry of a dot's own log: it has read `conversation` up to `number`.
@@ -323,6 +346,120 @@ impl Chat {
         })
     }
 
+    /// What is new in a conversation since a place in it.
+    pub async fn changes(&self, me: &Dot, ask: Changes) -> Result<Changed, Fault> {
+        let mut at = place(&ask.after)?;
+        let limit = limit(ask.limit);
+        let mut folded = self.folded.lock().await;
+        self.follow(&mut folded).await?;
+        let conversation = folded.conversation(&ask.conversation)?;
+        let newest = conversation.newest();
+        if !conversation.sees(me, newest) {
+            return Err(unknown());
+        }
+        if at > newest {
+            return Err(expired());
+        }
+        let log = talk(&ask.conversation);
+        let mut messages = Vec::new();
+        let mut told = BTreeSet::new();
+        let mut room = MAX_ANSWER;
+        'full: while at < newest {
+            let rows = self.store.read(&log, at, ROWS).await.map_err(storage)?;
+            if rows.is_empty() {
+                return Err(broken(&log, at + 1, "it is gone"));
+            }
+            for row in rows {
+                // Written since the log was folded: for the next time.
+                if row.number > newest {
+                    break 'full;
+                }
+                let entry = entry_of(&log, &row)?;
+                let counted = conversation
+                    .written(&entry.id)
+                    .is_some_and(|w| w.number == row.number && w.refused.is_none());
+                let touched = match entry.fact {
+                    Fact::Said { .. } => Some(entry.id),
+                    Fact::Edited { message, .. } | Fact::Recalled { message } => Some(message),
+                    Fact::Direct { .. } | Fact::Group { .. } | Fact::Added { .. } => None,
+                };
+                // Not one from before the asker joined.
+                let message = touched
+                    .filter(|id| counted && !told.contains(id))
+                    .and_then(|id| conversation.message(me, &id).ok());
+                if let Some(message) = message {
+                    let view = self.message(&ask.conversation, message).await?;
+                    if messages.len() == limit || !fits(&mut room, &view, messages.is_empty()) {
+                        break 'full;
+                    }
+                    told.insert(message.id.clone());
+                    messages.push(view);
+                }
+                at = row.number;
+            }
+        }
+        Ok(Changed {
+            messages,
+            after: Cursor(at.to_string()),
+            more: at < newest,
+        })
+    }
+
+    /// Those of `me`'s conversations that changed after a cursor of this
+    /// method's; without one, none, and the cursor of now.
+    pub async fn updates(&self, me: &Dot, after: Option<&Cursor>) -> Result<Updates, Fault> {
+        let after = after.map(Seen::parse).transpose()?;
+        let mut folded = self.folded.lock().await;
+        self.follow(&mut folded).await?;
+        let now = Seen(folded.change, None);
+        let mut conversations = Vec::new();
+        let Some(after) = after else {
+            return Ok(Updates {
+                conversations,
+                after: now.cursor(),
+                more: false,
+            });
+        };
+        if after.0 > folded.change {
+            return Err(expired());
+        }
+        let mut changed: Vec<(u64, &ConversationId)> = folded
+            .of
+            .get(me)
+            .into_iter()
+            .flatten()
+            .map(|id| (folded.changed(me, id), id))
+            .filter(|(change, id)| !after.has(*change, id))
+            .collect();
+        changed.sort_unstable();
+        let mut room = MAX_ANSWER;
+        for (change, id) in changed {
+            let view = self.view(&folded, me, id).await?;
+            if conversations.len() == MAX_PAGE || !fits(&mut room, &view, conversations.is_empty())
+            {
+                let (_, last): &(_, Cursor) = conversations.last().expect("the first fits");
+                return Ok(Updates {
+                    after: last.clone(),
+                    conversations,
+                    more: true,
+                });
+            }
+            conversations.push((view, Seen(change, Some(id.clone())).cursor()));
+        }
+        Ok(Updates {
+            conversations,
+            after: now.cursor(),
+            more: false,
+        })
+    }
+
+    /// Answers once anything at all, `me`'s or not, may have changed after a
+    /// cursor of [`Chat::updates`], as [`Store::changed`] does.
+    pub async fn changed(&self, after: &Cursor) -> Result<(), Fault> {
+        let Seen(change, _) = Seen::parse(after)?;
+        self.store.changed(change).await.map_err(storage)
+    }
+
     /// Writes `entry` and answers with `message` as it reads then.
     async fn tell(
         &self,
@@ -434,11 +571,12 @@ impl Chat {
             }
             for change in changes {
                 if let Some(id) = change.log.strip_prefix(TALK) {
-                    let id = id.parse().map_err(|f| broken(&change.log, 0, f))?;
+                    let id: ConversationId = id.parse().map_err(|f| broken(&change.log, 0, f))?;
+                    folded.changed.insert(id.clone(), change.change);
                     self.follow_talk(folded, &change.log, id).await?;
                 } else if let Some(dot) = change.log.strip_prefix(DOT) {
                     let dot = dot.parse().map_err(|f| broken(&change.log, 0, f))?;
-                    self.follow_marks(folded, &change.log, dot).await?;
+                    self.follow_marks(folded, &change, dot).await?;
                 }
                 folded.change = change.change;
             }
@@ -485,7 +623,12 @@ impl Chat {
         }
     }
 
-    async fn follow_marks(&self, folded: &mut Folded, log: &str, dot: Dot) -> Result<(), Fault> {
+    async fn follow_marks(
+        &self,
+        folded: &mut Folded,
+        Change { change, log }: &Change,
+        dot: Dot,
+    ) -> Result<(), Fault> {
         let marks = folded.marks.entry(dot).or_default();
         loop {
             let rows = self
@@ -501,7 +644,12 @@ impl Chat {
                     serde_json::from_str(&row.body).map_err(|e| broken(log, row.number, e))?;
                 let read = marks.read.entry(mark.conversation).or_default();
                 // Two devices may write out of order: the furthest counts.
-                *read = mark.number.max(*read);
+                if mark.number > read.number {
+                    *read = ReadTo {
+                        number: mark.number,
+                        change: *change,
+                    };
+                }
                 marks.newest = row.number;
             }
         }
@@ -577,6 +725,7 @@ impl Chat {
             made_at: conversation.made_at(),
             last,
             unread: conversation.unread(me, folded.read(me, id))? as u64,
+            place: Cursor(conversation.newest().to_string()),
         })
     }
 
@@ -614,8 +763,41 @@ impl Folded {
         self.marks
             .get(dot)
             .and_then(|marks| marks.read.get(id))
-            .copied()
-            .unwrap_or(0)
+            .map_or(0, |read| read.number)
+    }
+
+    /// The latest change to what `dot` sees of the conversation: an entry in
+    /// it, or how far they have read.
+    fn changed(&self, dot: &Dot, id: &ConversationId) -> u64 {
+        let read = self.marks.get(dot).and_then(|marks| marks.read.get(id));
+        let written = self.changed.get(id).copied().unwrap_or(0);
+        written.max(read.map_or(0, |read| read.change))
+    }
+}
+
+/// How far a follower has been told: of every change before this one, and of
+/// this one's conversations up to the one named, or all of them. Several
+/// conversations may be told of under one change (see [`ReadTo::change`]).
+struct Seen(u64, Option<ConversationId>);
+
+impl Seen {
+    fn has(&self, change: u64, id: &ConversationId) -> bool {
+        change < self.0 || change == self.0 && self.1.as_ref().is_none_or(|last| id <= last)
+    }
+
+    fn cursor(&self) -> Cursor {
+        Cursor(match &self.1 {
+            None => self.0.to_string(),
+            Some(id) => format!("{}.{id}", self.0),
+        })
+    }
+
+    fn parse(cursor: &Cursor) -> Result<Seen, Fault> {
+        let (change, id) = match cursor.0.split_once('.') {
+            None => (cursor.0.as_str(), None),
+            Some((change, id)) => (change, Some(id.parse().map_err(|_| not_ours(cursor))?)),
+        };
+        Ok(Seen(change.parse().map_err(|_| not_ours(cursor))?, id))
     }
 }
 
@@ -646,6 +828,13 @@ fn not_ours(cursor: &Cursor) -> Fault {
     Fault::new(
         Code::BadRequest,
         format!("{:?} is not a cursor from here", cursor.0),
+    )
+}
+
+fn expired() -> Fault {
+    Fault::new(
+        Code::ResumeExpired,
+        "the cursor is later than all there is; read everything again",
     )
 }
 

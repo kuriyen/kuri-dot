@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kuri_dot_chat::api::{
-    Add, ConversationView, Cursor, Direct, Edit, Get, Group, Kind, List, MessageView, Messages,
-    Read, Recall, Say,
+    Add, Changed, Changes, ConversationView, Cursor, Direct, Edit, Get, Group, Kind, List,
+    MessageView, Messages, Read, Recall, Say,
 };
 use kuri_dot_chat::chat::{Apart, MAX_ANSWER, MAX_PAGE};
 use kuri_dot_chat::store::{self, Answer, Change, Memory, Row, Store, StoreError};
@@ -553,6 +553,10 @@ impl Store for Overtaken {
     fn changes(&self, after: u64, limit: usize) -> Answer<'_, Vec<Change>> {
         self.inner.changes(after, limit)
     }
+
+    fn changed(&self, after: u64) -> Answer<'_, ()> {
+        self.inner.changed(after)
+    }
 }
 
 #[tokio::test]
@@ -606,6 +610,10 @@ impl Store for Mute {
     fn changes(&self, after: u64, limit: usize) -> Answer<'_, Vec<Change>> {
         self.inner.changes(after, limit)
     }
+
+    fn changed(&self, after: u64) -> Answer<'_, ()> {
+        self.inner.changed(after)
+    }
 }
 
 #[tokio::test]
@@ -625,4 +633,267 @@ async fn a_write_whose_answer_was_lost_is_written_once() {
     home.chat.say(&ana, say(&g, "m", "hi")).await.unwrap();
     let page = home.chat.messages(&ana, messages(&g)).await.unwrap();
     assert_eq!(names(&page.messages), ["m"]);
+}
+
+/// What `by` is told of after `after`: the conversations, and where to go on.
+async fn updates(chat: &Chat, by: &str, after: &Cursor) -> (Vec<ConversationView>, Cursor) {
+    let updates = chat.updates(&dot(by), Some(after)).await.unwrap();
+    assert!(!updates.more);
+    let views = updates.conversations.into_iter().map(|(view, _)| view);
+    (views.collect(), updates.after)
+}
+
+async fn now(chat: &Chat, by: &str) -> Cursor {
+    let updates = chat.updates(&dot(by), None).await.unwrap();
+    assert_eq!(updates.conversations, []);
+    updates.after
+}
+
+async fn changes(chat: &Chat, by: &str, of: &ConversationId, after: &Cursor) -> Changed {
+    let ask = Changes {
+        conversation: of.clone(),
+        after: after.clone(),
+        limit: None,
+    };
+    chat.changes(&dot(by), ask).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_follower_is_told_once_of_each_conversation_as_it_is_now() {
+    let home = Home::new();
+    let start = now(&home.chat, "bo").await;
+    let g = home.group("ana", &["bo"]).await;
+    for n in 0..3 {
+        home.say(&g, "ana", &format!("m{n}")).await;
+    }
+    let with = dot("cy");
+    let other = home.chat.direct(&dot("ana"), Direct { with }).await;
+    let other = other.unwrap().id;
+
+    let (told, after) = updates(&home.chat, "bo", &start).await;
+    assert_eq!(told, [home.get("bo", &g).await]);
+    assert_eq!(told[0].unread, 3);
+    let (told, _) = updates(&home.chat, "ana", &start).await;
+    assert_eq!(told.len(), 2);
+
+    // What others say elsewhere is not bo's to hear.
+    home.say(&other, "cy", "x").await;
+    let (told, after) = updates(&home.chat, "bo", &after).await;
+    assert_eq!(told, []);
+
+    // Reading is told to the reader's devices alone, being asked for or not.
+    let ana = now(&home.chat, "ana").await;
+    let read = Read {
+        conversation: g.clone(),
+        message: id("m1"),
+    };
+    home.chat.read(&dot("bo"), read).await.unwrap();
+    let (told, after) = updates(&home.chat, "bo", &after).await;
+    assert_eq!(told[0].unread, 1);
+    assert_eq!(updates(&home.chat, "ana", &ana).await.0, []);
+
+    // An old message edited, by a server that has only just started.
+    let another = home.another();
+    home.chat
+        .edit(&dot("ana"), edit(&g, "e", "m0", "new"))
+        .await
+        .unwrap();
+    let (told, _) = updates(&another, "bo", &after).await;
+    assert_eq!(told.len(), 1);
+    let changed = changes(&another, "bo", &g, &Cursor("0".into())).await;
+    assert_eq!(changed.messages[0].blocks, text("new"));
+}
+
+#[tokio::test]
+async fn someone_who_joins_is_told_of_it() {
+    let home = Home::new();
+    let g = home.group("ana", &[]).await;
+    home.say(&g, "ana", "before").await;
+    let start = now(&home.chat, "bo").await;
+    let add = Add {
+        conversation: g.clone(),
+        id: id("a"),
+        members: vec![dot("bo")],
+    };
+    home.chat.add(&dot("ana"), add).await.unwrap();
+    let (told, _) = updates(&home.chat, "bo", &start).await;
+    assert_eq!(told[0].id, g);
+    assert_eq!(told[0].last, None);
+
+    // An edit of what was said before is not theirs to see.
+    home.chat
+        .edit(&dot("ana"), edit(&g, "e", "before", "still"))
+        .await
+        .unwrap();
+    home.say(&g, "ana", "after").await;
+    let zero = Cursor("0".into());
+    assert_eq!(
+        names(&changes(&home.chat, "bo", &g, &zero).await.messages),
+        ["after"]
+    );
+    assert_eq!(
+        names(&changes(&home.chat, "ana", &g, &zero).await.messages),
+        ["before", "after"]
+    );
+}
+
+/// After a start, all of a dot's read marks are known by one change: whoever
+/// was told of some and cut off is still told of the rest.
+#[tokio::test]
+async fn stopping_between_two_of_one_change_misses_none() {
+    let home = Home::new();
+    let bo = dot("bo");
+    let mut all = Vec::new();
+    for name in ["g1", "g2", "g3"] {
+        let made = home.chat.group(&dot("ana"), group(name, &["bo"])).await;
+        let g = made.unwrap().id;
+        home.say(&g, "ana", "m").await;
+        all.push(g);
+    }
+    let start = now(&home.chat, "bo").await;
+    for g in &all {
+        let read = Read {
+            conversation: g.clone(),
+            message: id("m"),
+        };
+        home.chat.read(&bo, read).await.unwrap();
+    }
+    all.sort();
+    let restarted = home.another();
+    let first = restarted.updates(&bo, Some(&start)).await.unwrap();
+    let told: Vec<_> = first.conversations.iter().map(|(v, _)| &v.id).collect();
+    assert_eq!(told, Vec::from_iter(&all));
+    for (n, (_, cursor)) in first.conversations.iter().enumerate() {
+        let (rest, _) = updates(&restarted, "bo", cursor).await;
+        let rest: Vec<_> = rest.into_iter().map(|v| v.id).collect();
+        assert_eq!(rest, all[n + 1..]);
+    }
+}
+
+#[tokio::test]
+async fn updates_come_in_pages_with_none_skipped() {
+    let home = Home::new();
+    let start = now(&home.chat, "ana").await;
+    for n in 0..MAX_PAGE + 5 {
+        let ask = group(&format!("g{n}"), &[]);
+        home.chat.group(&dot("ana"), ask).await.unwrap();
+    }
+    let first = home.chat.updates(&dot("ana"), Some(&start)).await.unwrap();
+    assert_eq!((first.conversations.len(), first.more), (MAX_PAGE, true));
+    let (rest, _) = updates(&home.chat, "ana", &first.after).await;
+    let got: Vec<String> = first
+        .conversations
+        .into_iter()
+        .map(|(view, _)| view)
+        .chain(rest)
+        .map(|view| view.name)
+        .collect();
+    let made: Vec<String> = (0..MAX_PAGE + 5).map(|n| format!("g{n}")).collect();
+    assert_eq!(got, made);
+}
+
+#[tokio::test]
+async fn what_changed_in_a_conversation_is_told_once_as_it_reads_now() {
+    let home = Home::new();
+    let ana = dot("ana");
+    let g = home.group("ana", &["bo"]).await;
+    for name in ["old", "edited", "recalled"] {
+        home.say(&g, "ana", name).await;
+    }
+    let place = home.get("bo", &g).await.place;
+    assert_eq!(changes(&home.chat, "bo", &g, &place).await.messages, []);
+
+    home.chat
+        .edit(&ana, edit(&g, "e1", "edited", "a"))
+        .await
+        .unwrap();
+    home.say(&g, "bo", "new").await;
+    home.chat
+        .recall(&ana, recall(&g, "r1", "recalled"))
+        .await
+        .unwrap();
+    home.chat
+        .edit(&ana, edit(&g, "e2", "edited", "b"))
+        .await
+        .unwrap();
+    let told = changes(&home.chat, "bo", &g, &place).await;
+    assert_eq!(names(&told.messages), ["edited", "new", "recalled"]);
+    assert_eq!(told.messages[0].blocks, text("b"));
+    assert!(told.messages[2].recalled);
+    assert!(!told.more);
+    assert_eq!(told.after, home.get("bo", &g).await.place);
+
+    // The same, one at a time.
+    let (mut after, mut got) = (place.clone(), Vec::new());
+    loop {
+        let ask = Changes {
+            conversation: g.clone(),
+            after,
+            limit: Some(1),
+        };
+        let page = home.chat.changes(&dot("bo"), ask).await.unwrap();
+        got.extend(page.messages);
+        after = page.after;
+        if !page.more {
+            break;
+        }
+    }
+    // Each page tells anew: the message edited twice comes with either edit.
+    assert_eq!(names(&got), ["edited", "new", "recalled", "edited"]);
+
+    let ask = Changes {
+        conversation: g,
+        after: place,
+        limit: None,
+    };
+    assert_eq!(
+        code(home.chat.changes(&dot("cy"), ask).await),
+        Code::NotFound
+    );
+}
+
+#[tokio::test]
+async fn an_entry_left_out_is_not_told_of() {
+    let home = Home::new();
+    let g = home.group("ana", &["bo"]).await;
+    home.say(&g, "ana", "m").await;
+    let place = home.get("bo", &g).await.place;
+    // Written by another server that had not seen that m is ana's.
+    let late = r#"{"id":"l","by":"bo","at":9,"fact":{"fact":"recalled","message":"m"}}"#;
+    let log = format!("talk/{g}");
+    home.store.append(&log, "l", late).await.unwrap();
+    let told = changes(&home.chat, "bo", &g, &place).await;
+    assert_eq!((told.messages, told.more), (vec![], false));
+    assert_ne!(told.after, place);
+}
+
+#[tokio::test]
+async fn a_cursor_from_a_later_state_than_the_logs_is_refused() {
+    let home = Home::new();
+    let g = home.group("ana", &[]).await;
+    home.say(&g, "ana", "m").await;
+    let (later, place) = (
+        now(&home.chat, "ana").await,
+        home.get("ana", &g).await.place,
+    );
+
+    // The logs, put back as they were before m was said.
+    let copy = Home::new();
+    copy.group("ana", &[]).await;
+    let ana = dot("ana");
+    let updates = copy.chat.updates(&ana, Some(&later)).await;
+    assert_eq!(code(updates), Code::ResumeExpired);
+    let ask = Changes {
+        conversation: g,
+        after: place,
+        limit: None,
+    };
+    assert_eq!(
+        code(copy.chat.changes(&ana, ask).await),
+        Code::ResumeExpired
+    );
+    for bad in ["", "x", "1.", "1.x", "-1", "1.group_00"] {
+        let updates = copy.chat.updates(&ana, Some(&Cursor(bad.into()))).await;
+        assert_eq!(code(updates), Code::BadRequest, "{bad:?}");
+    }
 }

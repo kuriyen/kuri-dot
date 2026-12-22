@@ -7,15 +7,18 @@ mod common;
 use std::time::Duration;
 
 use common::{MINUTE, Running, loopback, start};
-use kuri_dot::chat::{APP, DIRECT, MESSAGES, SAY};
+use kuri_dot::chat::{APP, DIRECT, FOLLOW, MESSAGES, SAY};
 use kuri_dot::household::Change;
 use kuri_dot::service::{self, WriteArgs};
-use kuri_dot_chat::api::{ConversationView, Direct, MessagePage, MessageView, Messages, Say};
+use kuri_dot_chat::api::{
+    ConversationView, Cursor, Direct, Event, Follow, MessagePage, MessageView, Messages, Say,
+};
 use kuri_dot_chat::{Block, Code, Fault};
 use kuri_link::{
-    CallError, Gateway, Given, Household, Node, PairedAs, Pairing, PeerAddr, PeerSet, Person,
-    Relays, Role, Scope, from_value, to_value,
+    CallError, Duplex, Gateway, Given, Household, Node, PairedAs, Pairing, PeerAddr, PeerSet,
+    Person, Relays, Role, Scope, from_value, to_value,
 };
+use tokio::io::AsyncReadExt;
 
 async fn node() -> Node {
     Node::builder()
@@ -53,6 +56,48 @@ async fn ask<A: serde::Serialize, T: serde::de::DeserializeOwned>(
             "kuri-dot stopped by itself"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// `asker` follows from `after`, asked again until kuri-dot is there.
+async fn follow(
+    asker: &Node,
+    at: &PeerAddr,
+    after: Option<Cursor>,
+    program: &mut Running,
+) -> Result<Duplex, Fault> {
+    let args = to_value(&Follow { after }).unwrap();
+    loop {
+        if let Ok(conn) = asker.connect(at.clone(), APP).await {
+            match conn.open(FOLLOW, args.clone()).await {
+                Ok(stream) => return Ok(stream),
+                Err(CallError::Fault(fault)) => {
+                    if let Some(fault) = Fault::parse(&fault.message) {
+                        return Err(fault);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        assert!(
+            program.0.try_wait().unwrap().is_none(),
+            "kuri-dot stopped by itself"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The next event but a heartbeat; none once the stream is over or cut.
+async fn next(stream: &mut Duplex) -> Option<Event> {
+    loop {
+        let mut length = [0; 4];
+        stream.recv.read_exact(&mut length).await.ok()?;
+        let mut frame = vec![0; u32::from_be_bytes(length) as usize];
+        stream.recv.read_exact(&mut frame).await.ok()?;
+        match ciborium::from_reader(&frame[..]).unwrap() {
+            Event::Heartbeat {} => {}
+            event => return Some(event),
+        }
     }
 }
 
@@ -130,7 +175,22 @@ async fn two_people_talk_and_it_is_kept() {
             }],
             reply_to: None,
         };
+        let mut hearing = follow(&bo, &at, None, &mut program).await.unwrap();
+        let ready = next(&mut hearing).await;
+        assert!(matches!(ready, Some(Event::Ready { .. })), "{ready:?}");
+        let refused = follow(&preview, &at, None, &mut program).await;
+        assert_eq!(refused.unwrap_err().code, Code::NotMember);
+
         let said: MessageView = ask(&ana, &at, APP, SAY, &say, &mut program).await.unwrap();
+        let Some(Event::Conversation {
+            conversation,
+            cursor,
+        }) = next(&mut hearing).await
+        else {
+            panic!("bo does not hear of it");
+        };
+        assert_eq!(conversation.last.as_ref(), Some(&said));
+        assert_eq!(conversation.unread, 1);
 
         let messages = Messages {
             conversation: direct.id,
@@ -156,6 +216,20 @@ async fn two_people_talk_and_it_is_kept() {
             .await
             .unwrap();
         assert_eq!(kept, heard);
+
+        // The stream went with the program, and goes on where it was.
+        assert_eq!(next(&mut hearing).await, None);
+        let more = Say {
+            id: "m2".parse().unwrap(),
+            ..say
+        };
+        let more: MessageView = ask(&ana, &at, APP, SAY, &more, &mut program).await.unwrap();
+        let mut hearing = follow(&bo, &at, Some(cursor), &mut program).await.unwrap();
+        next(&mut hearing).await;
+        let Some(Event::Conversation { conversation, .. }) = next(&mut hearing).await else {
+            panic!("bo does not hear of it");
+        };
+        assert_eq!(conversation.last, Some(more));
     })
     .await
     .expect("within a minute");

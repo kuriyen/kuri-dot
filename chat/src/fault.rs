@@ -32,13 +32,20 @@ pub enum Code {
     Unreachable,
     /// What was asked does not go together, or a cursor is not chat's.
     BadRequest,
+    /// A cursor is from later than anything the logs hold: they were put
+    /// back from a copy. What the asker has may never have been; it reads
+    /// everything again.
+    ResumeExpired,
+    /// The asker follows from too many places at once, and this one was
+    /// closed for a newer. Said by the host, which alone keeps count.
+    TooManyStreams,
     /// Chat's own storage failed. Asked again under the same id, a write is
     /// still written once.
     Storage,
 }
 
 /// Every code, for tests and documentation.
-pub const CODES: [Code; 13] = [
+pub const CODES: [Code; 15] = [
     Code::NotMember,
     Code::BadId,
     Code::BadContent,
@@ -51,6 +58,8 @@ pub const CODES: [Code; 13] = [
     Code::Conflict,
     Code::Unreachable,
     Code::BadRequest,
+    Code::ResumeExpired,
+    Code::TooManyStreams,
     Code::Storage,
 ];
 
@@ -70,6 +79,8 @@ impl Code {
             Code::Conflict => "conflict",
             Code::Unreachable => "unreachable",
             Code::BadRequest => "bad_request",
+            Code::ResumeExpired => "resume_expired",
+            Code::TooManyStreams => "too_many_streams",
             Code::Storage => "storage",
         }
     }

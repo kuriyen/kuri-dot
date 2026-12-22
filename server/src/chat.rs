@@ -19,11 +19,13 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use kuri_dot_chat::api::{Event, Follow};
 use kuri_dot_chat::chat::Apart;
 use kuri_dot_chat::{Chat, Code, Directory, Dot, Fault, Store, StoreError};
-use kuri_link::{AppError, BoxFuture, Caller, Role, Service, Value, to_value};
+use kuri_link::{AppError, BoxFuture, Caller, OpenHandler, Role, Service, Value, to_value};
 use serde::de::DeserializeOwned;
 
+use crate::follow::{self, Streams};
 use crate::service::Residents;
 
 /// The Kuri Link application chat is served as.
@@ -39,11 +41,14 @@ pub const SAY: &str = "chat.say";
 pub const EDIT: &str = "chat.edit";
 pub const RECALL: &str = "chat.recall";
 pub const READ: &str = "chat.read";
+pub const CHANGES: &str = "chat.changes";
+/// The only one that is opened, not called: see [`crate::follow`].
+pub const FOLLOW: &str = "chat.follow";
 
 /// Every method, each a member's: for whoever pairs a device to widen or
 /// narrow what it may call.
-pub const METHODS: [&str; 10] = [
-    DIRECT, GROUP, ADD, GET, LIST, MESSAGES, SAY, EDIT, RECALL, READ,
+pub const METHODS: [&str; 12] = [
+    DIRECT, GROUP, ADD, GET, LIST, MESSAGES, SAY, EDIT, RECALL, READ, CHANGES, FOLLOW,
 ];
 
 /// Chat, served to the home.
@@ -51,6 +56,7 @@ pub const METHODS: [&str; 10] = [
 pub struct ChatService {
     chat: Chat,
     residents: Residents,
+    streams: Streams,
 }
 
 impl ChatService {
@@ -59,26 +65,27 @@ impl ChatService {
         ChatService {
             chat: Chat::new(store, Arc::new(Home(residents.clone())), now),
             residents,
+            streams: Streams::default(),
         }
     }
 
     /// The person asking, if they are one who may.
-    async fn who(&self, caller: &Caller) -> Result<Dot, AppError> {
+    async fn who(&self, caller: &Caller) -> Result<Dot, Fault> {
         let refused = || {
-            failed(Fault::new(
+            Fault::new(
                 Code::NotMember,
                 "chat is for the home's people, from the app or its page",
-            ))
+            )
         };
         let person = caller.person().ok_or_else(refused)?;
         if !matches!(caller.role(), Some(Role::App | Role::Page)) || !in_household(&caller.claims) {
             return Err(refused());
         }
-        let dot: Dot = person.as_str().parse().map_err(failed)?;
+        let dot: Dot = person.as_str().parse()?;
         match missing(&self.residents, vec![dot.clone()]).await {
             Ok(None) => Ok(dot),
             Ok(Some(_)) => Err(refused()),
-            Err(e) => Err(failed(Fault::new(Code::Storage, e.to_string()))),
+            Err(e) => Err(Fault::new(Code::Storage, e.to_string())),
         }
     }
 }
@@ -92,7 +99,7 @@ impl Service for ChatService {
     ) -> BoxFuture<'static, Result<Value, AppError>> {
         Box::pin(async move {
             // Who asks is checked before what they sent is read.
-            let me = &self.who(&caller).await?;
+            let me = &self.who(&caller).await.map_err(failed)?;
             let chat = &self.chat;
             match method.as_str() {
                 DIRECT => answer(chat.direct(me, decode(args)?).await),
@@ -105,8 +112,38 @@ impl Service for ChatService {
                 EDIT => answer(chat.edit(me, decode(args)?).await),
                 RECALL => answer(chat.recall(me, decode(args)?).await),
                 READ => answer(chat.read(me, decode(args)?).await),
+                CHANGES => answer(chat.changes(me, decode(args)?).await),
                 _ => Err(AppError::NoSuchMethod(method)),
             }
+        })
+    }
+
+    fn accept_open(
+        self: Arc<Self>,
+        caller: Caller,
+        method: String,
+        args: Value,
+    ) -> BoxFuture<'static, Result<OpenHandler, AppError>> {
+        Box::pin(async move {
+            let me = self.who(&caller).await.map_err(failed)?;
+            if method != FOLLOW {
+                return Err(AppError::NoSuchMethod(method));
+            }
+            let Follow { after } = decode(args)?;
+            // Asked before the stream is accepted: a cursor that is no good
+            // is refused, as a call would be.
+            let updates = self.chat.updates(&me, after.as_ref()).await;
+            let updates = updates.map_err(failed)?;
+            let cursor = after.unwrap_or_else(|| updates.after.clone());
+            let first = (Event::Ready { cursor }, updates);
+            let place = self.streams.open(&me);
+            let follow: OpenHandler = Box::new(move |duplex| {
+                Box::pin(async move {
+                    let admitted = || async { self.who(&caller).await.map(|_| ()) };
+                    follow::follow(&self.chat, &me, first, place, duplex, admitted).await;
+                })
+            });
+            Ok(follow)
         })
     }
 
@@ -183,8 +220,12 @@ fn now() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use kuri_dot_chat::api;
+    use std::time::Duration;
+
+    use kuri_dot_chat::ConversationId;
+    use kuri_dot_chat::api::{self, Cursor};
     use kuri_link::{NodeKey, Origin, from_value};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
 
     use super::*;
     use crate::household::Change;
@@ -356,6 +397,229 @@ mod tests {
             members: vec!["di".parse().unwrap()],
         };
         home.ask(device("ana", "app"), ADD, &add).await.unwrap();
+    }
+
+    /// One end of a followed stream.
+    struct Following {
+        send: WriteHalf<DuplexStream>,
+        recv: ReadHalf<DuplexStream>,
+    }
+
+    impl Home {
+        /// `person` follows, over a pipe that holds `room` bytes.
+        async fn follow(
+            &self,
+            caller: Caller,
+            after: Option<Cursor>,
+            room: usize,
+        ) -> Result<Following, Fault> {
+            let args = to_value(&Follow { after }).unwrap();
+            let accepted = self.chat.clone().accept_open(caller, FOLLOW.into(), args);
+            let run = accepted.await.map_err(|e| match e {
+                AppError::Failed(message) => Fault::parse(&message).expect(&message),
+                other => panic!("not a fault of chat's: {other:?}"),
+            })?;
+            let (ours, theirs) = tokio::io::duplex(room);
+            let (recv, send) = tokio::io::split(theirs);
+            tokio::spawn(run(kuri_link::Duplex {
+                send: Box::new(send),
+                recv: Box::new(recv),
+            }));
+            let (recv, send) = tokio::io::split(ours);
+            Ok(Following { send, recv })
+        }
+
+        /// ana's direct conversation with bo.
+        async fn direct(&self) -> ConversationId {
+            let made = self.ask(device("ana", "app"), DIRECT, &with("bo")).await;
+            from_value::<api::ConversationView>(made.unwrap())
+                .unwrap()
+                .id
+        }
+
+        async fn say(&self, to: &ConversationId, id: &str) {
+            let say = api::Say {
+                conversation: to.clone(),
+                id: id.parse().unwrap(),
+                blocks: vec![kuri_dot_chat::Block::MentionAll {}],
+                reply_to: None,
+            };
+            self.ask(device("ana", "app"), SAY, &say).await.unwrap();
+        }
+    }
+
+    impl Following {
+        /// The next event; none at a clean end.
+        async fn next(&mut self) -> Option<Event> {
+            let mut length = [0; 4];
+            if let Err(e) = self.recv.read_exact(&mut length).await {
+                assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof);
+                return None;
+            }
+            let mut frame = vec![0; u32::from_be_bytes(length) as usize];
+            self.recv.read_exact(&mut frame).await.unwrap();
+            Some(ciborium::from_reader(&frame[..]).unwrap())
+        }
+
+        async fn ready(&mut self) -> Cursor {
+            match self.next().await {
+                Some(Event::Ready { cursor }) => cursor,
+                other => panic!("not ready first: {other:?}"),
+            }
+        }
+
+        /// The last message of the conversation it is told of next.
+        async fn hears(&mut self) -> (String, Cursor) {
+            match self.next().await {
+                Some(Event::Conversation {
+                    conversation,
+                    cursor,
+                }) => (conversation.last.unwrap().id.as_str().into(), cursor),
+                other => panic!("not of a conversation: {other:?}"),
+            }
+        }
+
+        async fn ends(&mut self) -> Code {
+            let fault = match self.next().await {
+                Some(Event::End { fault }) => Fault::parse(&fault).unwrap(),
+                other => panic!("not the end: {other:?}"),
+            };
+            assert_eq!(self.next().await, None);
+            fault.code
+        }
+    }
+
+    const ROOM: usize = 1 << 16;
+
+    // Time is tokio's own in these, and passes when nothing else happens.
+
+    #[tokio::test(start_paused = true)]
+    async fn a_follower_hears_what_happens_and_goes_on_where_it_ended() {
+        let home = Home::new();
+        let direct = home.direct().await;
+        let bo = || device("bo", "page");
+        let start = tokio::time::Instant::now();
+        let mut stream = home.follow(bo(), None, ROOM).await.unwrap();
+        stream.ready().await;
+        home.say(&direct, "m1").await;
+        assert_eq!(stream.hears().await.0, "m1");
+        assert_eq!(start.elapsed(), Duration::ZERO, "at once");
+        home.say(&direct, "m2").await;
+        let (m2, cursor) = stream.hears().await;
+        assert_eq!(m2, "m2");
+
+        // Quiet, it still says that it is there; then its life is over.
+        let mut beats = 0;
+        while let Some(event) = stream.next().await {
+            assert_eq!(event, Event::Heartbeat {});
+            beats += 1;
+        }
+        assert_eq!(start.elapsed(), follow::LIFE);
+        assert_eq!(beats, 2);
+
+        home.say(&direct, "m3").await;
+        home.say(&direct, "m4").await;
+        let mut stream = home.follow(bo(), Some(cursor.clone()), ROOM).await.unwrap();
+        assert_eq!(stream.ready().await, cursor);
+        let (m4, cursor) = stream.hears().await;
+        assert_eq!(m4, "m4", "both are told of once");
+        home.say(&direct, "m5").await;
+        assert_eq!(stream.hears().await.0, "m5");
+
+        let mut late = home.follow(bo(), Some(cursor), ROOM).await.unwrap();
+        late.ready().await;
+        assert_eq!(late.hears().await.0, "m5");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn someone_removed_hears_no_more() {
+        let home = Home::new();
+        let group = api::Group {
+            id: "g".parse().unwrap(),
+            name: "g".into(),
+            description: String::new(),
+            members: vec!["bo".parse().unwrap()],
+        };
+        let made = home.ask(device("ana", "app"), GROUP, &group).await;
+        let made: api::ConversationView = from_value(made.unwrap()).unwrap();
+        let mut bo = home.follow(device("bo", "app"), None, ROOM).await.unwrap();
+        bo.ready().await;
+        home.change(Change::RemovePerson {
+            person: "bo".parse().unwrap(),
+        });
+        home.say(&made.id, "m").await;
+        assert_eq!(bo.ends().await, Code::NotMember);
+        let refused = home.follow(device("bo", "app"), None, ROOM).await;
+        assert_eq!(refused.err().unwrap().code, Code::NotMember);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn someone_removed_hears_not_even_that_it_is_quiet() {
+        let home = Home::new();
+        let mut quiet = home.follow(device("bo", "app"), None, ROOM).await.unwrap();
+        quiet.ready().await;
+        home.change(Change::RemovePerson {
+            person: "bo".parse().unwrap(),
+        });
+        assert_eq!(quiet.ends().await, Code::NotMember);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_may_not_follow_is_refused_before_the_stream() {
+        let home = Home::new();
+        home.direct().await;
+        let refused = home.follow(device("ana", "preview"), None, ROOM).await;
+        assert_eq!(refused.err().unwrap().code, Code::NotMember);
+        for (cursor, code) in [("x", Code::BadRequest), ("999", Code::ResumeExpired)] {
+            let after = Some(Cursor(cursor.into()));
+            let refused = home.follow(device("ana", "app"), after, ROOM).await;
+            assert_eq!(refused.err().unwrap().code, code);
+        }
+        let other = home
+            .chat
+            .clone()
+            .accept_open(device("ana", "app"), SAY.into(), Value::Null)
+            .await;
+        assert!(matches!(other, Err(AppError::NoSuchMethod(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_stream_too_many_closes_the_oldest() {
+        let home = Home::new();
+        let ana = || device("ana", "app");
+        let mut streams = Vec::new();
+        for _ in 0..follow::MAX_OF_ONE {
+            let mut stream = home.follow(ana(), None, ROOM).await.unwrap();
+            stream.ready().await;
+            streams.push(stream);
+        }
+        let mut bo = home.follow(device("bo", "app"), None, ROOM).await.unwrap();
+        bo.ready().await;
+        // One that closes itself gives its place up.
+        let mut left = streams.remove(3);
+        left.send.shutdown().await.unwrap();
+        assert_eq!(left.next().await, None);
+        streams.push(home.follow(ana(), None, ROOM).await.unwrap());
+        streams.last_mut().unwrap().ready().await;
+
+        home.follow(ana(), None, ROOM).await.unwrap().ready().await;
+        assert_eq!(streams[0].ends().await, Code::TooManyStreams);
+        assert_eq!(streams[1].next().await, Some(Event::Heartbeat {}));
+        assert_eq!(bo.next().await, Some(Event::Heartbeat {}));
+    }
+
+    /// One who does not read holds no place past the stream's life.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_nobody_reads_is_given_up() {
+        let home = Home::new();
+        let direct = home.direct().await;
+        let mut stuck = home.follow(device("bo", "app"), None, 64).await.unwrap();
+        home.say(&direct, "m").await;
+        tokio::time::sleep(follow::LIFE * 2).await;
+        assert_eq!(home.chat.streams.count(), 0);
+        let mut all = Vec::new();
+        stuck.recv.read_to_end(&mut all).await.unwrap();
+        assert!(all.len() < 200, "{}", all.len());
     }
 
     #[tokio::test]

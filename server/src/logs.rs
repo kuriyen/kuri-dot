@@ -8,13 +8,19 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use kuri_dot_chat::store::{Answer, Change, Row};
+use kuri_dot_chat::store::{self, Answer, Change, Row};
 use kuri_dot_chat::{Store, StoreError};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use tokio::sync::watch;
 
 /// Chat's logs in a SQLite file.
 #[derive(Debug, Clone)]
-pub struct Logs(Arc<Mutex<Connection>>);
+pub struct Logs {
+    db: Arc<Mutex<Connection>>,
+    /// The latest change this process knows of, for whoever waits for the
+    /// next. What another process writes to the file is not heard here.
+    latest: Arc<watch::Sender<u64>>,
+}
 
 /// The layout this version writes, kept in SQLite's `user_version`.
 const LAYOUT: i64 = 1;
@@ -69,7 +75,12 @@ impl Logs {
                  COMMIT;",
             )?;
         }
-        Ok(Logs(Arc::new(Mutex::new(db))))
+        let latest: i64 =
+            db.query_row("SELECT coalesce(max(change), 0) FROM log", [], |r| r.get(0))?;
+        Ok(Logs {
+            db: Arc::new(Mutex::new(db)),
+            latest: Arc::new(watch::Sender::new(latest as u64)),
+        })
     }
 
     /// Runs `ask` off the async threads: a write waits until it is on disk.
@@ -77,7 +88,7 @@ impl Logs {
         &self,
         ask: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Answer<'a, T> {
-        let db = self.0.clone();
+        let db = self.db.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let mut db: MutexGuard<Connection> = db.lock().unwrap_or_else(|p| p.into_inner());
@@ -93,7 +104,16 @@ impl Logs {
 impl Store for Logs {
     fn append<'a>(&'a self, log: &'a str, id: &'a str, body: &'a str) -> Answer<'a, u64> {
         let (log, id, body) = (log.to_owned(), id.to_owned(), body.to_owned());
-        self.run(move |db| append(db, &log, &id, &body))
+        let latest = self.latest.clone();
+        self.run(move |db| {
+            let (number, change) = append(db, &log, &id, &body)?;
+            // Here, still holding the file, so that it only ever grows, and
+            // is told even if whoever asked has gone.
+            if let Some(change) = change {
+                latest.send_replace(change);
+            }
+            Ok(number)
+        })
     }
 
     fn read<'a>(&'a self, log: &'a str, after: u64, limit: usize) -> Answer<'a, Vec<Row>> {
@@ -129,9 +149,19 @@ impl Store for Logs {
             .collect()
         })
     }
+
+    fn changed(&self, after: u64) -> Answer<'_, ()> {
+        Box::pin(store::later(self.latest.subscribe(), after))
+    }
 }
 
-fn append(db: &mut Connection, log: &str, id: &str, body: &str) -> rusqlite::Result<u64> {
+/// The entry's number, and the change's if it was not there already.
+fn append(
+    db: &mut Connection,
+    log: &str,
+    id: &str,
+    body: &str,
+) -> rusqlite::Result<(u64, Option<u64>)> {
     // Immediate: what is read here decides what is written, so no one else
     // writes between the two, another process included.
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -145,7 +175,7 @@ fn append(db: &mut Connection, log: &str, id: &str, body: &str) -> rusqlite::Res
             .query_row(params![key, id], |r| r.get(0))
             .optional()?;
         if let Some(number) = there {
-            return Ok(number as u64);
+            return Ok((number as u64, None));
         }
     }
     let change: i64 = tx.query_row("SELECT coalesce(max(change), 0) + 1 FROM log", [], |r| {
@@ -172,7 +202,7 @@ fn append(db: &mut Connection, log: &str, id: &str, body: &str) -> rusqlite::Res
         params![key, number, id, body],
     )?;
     tx.commit()?;
-    Ok(number as u64)
+    Ok((number as u64, Some(change as u64)))
 }
 
 /// SQLite's integers end where half of `u64`'s do; no number gets there.

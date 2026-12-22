@@ -89,6 +89,36 @@ what only reads.
 | `chat.messages` | a page of a conversation, or of one thread |
 | `chat.say`, `chat.edit`, `chat.recall` | says something, changes it, takes it back |
 | `chat.read` | notes how far the asker has read |
+| `chat.changes` | the messages said, edited or recalled in a conversation since a place in it |
+| `chat.follow` | opened, not called: tells which conversations change, as they do |
+
+### Following
+
+`chat.follow` is a Kuri Link stream of events, each a frame of 4 bytes of
+length, big-endian, and then CBOR (`Event` in `chat/src/api.rs`): `ready`,
+then a `conversation` whenever one of the asker's changes, as it is now, and
+a `heartbeat` every 20 seconds.
+
+To keep up with everything:
+1. Open `chat.follow`, and after `ready` read `chat.list`, and `chat.get`
+   and `chat.messages` of what is shown. Keep each conversation's `place`
+   from before its messages were read.
+2. When a `conversation` comes whose `place` is not the one kept, ask for
+   `chat.changes` after the one kept, until there is no `more`. A message
+   that comes again takes the place of the one before.
+3. Every stream ends after a minute. Open the next one with the last
+   event's `cursor`. The same after a lost connection, however long it was:
+   each conversation that changed is told of once.
+4. `resume_expired` means that the logs were put back from a copy older than
+   the cursor: read everything again.
+5. An `end` event has the reason in it. After `too_many_streams`, more than
+   8 open for one person, or 64 in the home, wait until someone looks.
+
+A stream is that short because a device is admitted when it opens one: a
+device that was unpaired hears for a minute more at most.
+
+A cursor counts every change to the home's chat. Whoever takes one apart
+learns how much is written in the home, and not where or by whom.
 
 A fault's message is `<code>: <detail>`, as the household's is;
 `chat/src/fault.rs` lists the codes.

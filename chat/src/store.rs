@@ -6,6 +6,9 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
+use std::task::Poll;
+
+use tokio::sync::watch;
 
 /// What a [`Store`] answers with, boxed so that a store can be chosen when
 /// the program runs.
@@ -56,11 +59,21 @@ pub trait Store: Send + Sync {
     /// Up to `limit` of the logs that changed after `after`, the one that
     /// has waited longest first, each once however often it changed.
     fn changes(&self, after: u64, limit: usize) -> Answer<'_, Vec<Change>>;
+
+    /// Answers once some log has changed after `after`: at once if one has
+    /// already. It may answer for nothing, and it may miss what another
+    /// process wrote, so whoever waits asks for the changes themselves, and
+    /// asks now and then without being told.
+    fn changed(&self, after: u64) -> Answer<'_, ()>;
 }
 
 /// A store that forgets everything with its process, for tests.
 #[derive(Debug, Default)]
-pub struct Memory(Mutex<Logs>);
+pub struct Memory {
+    logs: Mutex<Logs>,
+    /// The latest change's number, for whoever waits for the next.
+    latest: watch::Sender<u64>,
+}
 
 #[derive(Debug, Default)]
 struct Logs {
@@ -76,7 +89,7 @@ struct Log {
 
 impl Memory {
     fn logs(&self) -> std::sync::MutexGuard<'_, Logs> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner())
+        self.logs.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
@@ -97,6 +110,7 @@ impl Store for Memory {
             });
             log.change = change;
             logs.change = change;
+            self.latest.send_replace(change);
             Ok(number)
         })
     }
@@ -131,6 +145,20 @@ impl Store for Memory {
             Ok(changes)
         })
     }
+
+    fn changed(&self, after: u64) -> Answer<'_, ()> {
+        Box::pin(later(self.latest.subscribe(), after))
+    }
+}
+
+/// Answers once the number in `latest` is over `after`: [`Store::changed`]
+/// for a store that keeps its latest change's number in a channel.
+pub async fn later(mut latest: watch::Receiver<u64>, after: u64) -> Result<(), StoreError> {
+    latest
+        .wait_for(|&change| change > after)
+        .await
+        .map(|_| ())
+        .map_err(|_| StoreError("the store was closed".into()))
 }
 
 /// What every [`Store`] must do, for the tests of each. `store` is empty.
@@ -180,4 +208,16 @@ pub async fn check(store: &dyn Store) {
     assert_eq!(store.changes(before[1].change, 9).await.unwrap(), now[1..]);
     assert_eq!(store.changes(now[1].change, 9).await.unwrap(), []);
     assert_eq!(store.changes(u64::MAX, 9).await.unwrap(), []);
+
+    // Who waits is told of the next change, and at once of an earlier one.
+    store.changed(0).await.unwrap();
+    store.changed(now[0].change).await.unwrap();
+    let mut next = store.changed(now[1].change);
+    std::future::poll_fn(|cx| {
+        assert!(next.as_mut().poll(cx).is_pending(), "nothing has changed");
+        Poll::Ready(())
+    })
+    .await;
+    store.append("b", "y", "more").await.unwrap();
+    next.await.unwrap();
 }

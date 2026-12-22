@@ -77,6 +77,26 @@ pub struct Messages {
     pub limit: Option<u32>,
 }
 
+/// What has changed in a conversation since a [`ConversationView::place`],
+/// or since the last answer to this.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Changes {
+    pub conversation: ConversationId,
+    pub after: Cursor,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// The asker's conversations as they change, from now on or from the
+/// [`Event`] whose cursor is `after`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Follow {
+    #[serde(default)]
+    pub after: Option<Cursor>,
+}
+
 /// Says something. `id` is the message's from then on; sent again with the
 /// same words, it is said once.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +152,9 @@ pub struct ConversationView {
     pub last: Option<MessageView>,
     /// How many messages of others' the asker has not read.
     pub unread: u64,
+    /// Where the conversation is now: give it to [`Changes`] for what is new
+    /// in it after this. The same as before means that no message is.
+    pub place: Cursor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,4 +200,41 @@ pub struct MessagePage {
     /// Give it as `after` for the ones after these, now or later. With no
     /// messages, the one that was asked with.
     pub after: Option<Cursor>,
+}
+
+/// The messages said, edited or recalled since a place, each once and as it
+/// reads now, in the order they were first touched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Changed {
+    pub messages: Vec<MessageView>,
+    /// Give it as `after` for what comes after these.
+    pub after: Cursor,
+    /// Whether there is more after these already.
+    pub more: bool,
+}
+
+/// What someone who follows is told. More kinds may come: one that is not
+/// known is passed over.
+///
+/// It tells of state and not of what happened: a conversation that changed
+/// ten times while nobody listened is told of once, as it is now. So nothing
+/// has to be kept for those who are away, and nobody is away too long.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    /// The first: whatever changes after this is told.
+    Ready { cursor: Cursor },
+    /// Something was said, edited or recalled in it, someone joined it (the
+    /// asker, perhaps), or the asker read on in it on another device. It may
+    /// be told again unchanged.
+    Conversation {
+        conversation: Box<ConversationView>,
+        /// Give it to [`Follow`] to go on after this one.
+        cursor: Cursor,
+    },
+    /// Nothing, but whoever listens knows that it still would be told.
+    Heartbeat {},
+    /// The last, when it ends for a reason: a [`Fault`](crate::Fault), as it
+    /// prints.
+    End { fault: String },
 }
