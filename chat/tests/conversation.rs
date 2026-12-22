@@ -1,0 +1,416 @@
+//! A conversation's rules, through what its log makes of it.
+
+use kuri_dot_chat::conversation::{MAX_EDITS, MAX_MEMBERS};
+use kuri_dot_chat::{Block, Code, Conversation, Dot, Entry, Fact, Fault, MessageId, Page};
+
+fn dot(s: &str) -> Dot {
+    s.parse().unwrap()
+}
+
+fn id(s: &str) -> MessageId {
+    s.parse().unwrap()
+}
+
+fn text(s: &str) -> Vec<Block> {
+    vec![Block::Text { text: s.into() }]
+}
+
+fn mention(s: &str) -> Vec<Block> {
+    vec![Block::Mention { dot: dot(s) }]
+}
+
+/// A log and what it folds to, written to as a server does: checked, then
+/// appended, then folded.
+struct Log {
+    entries: Vec<Entry>,
+    folded: Conversation,
+}
+
+impl Log {
+    fn begin(by: &str, fact: Fact) -> Log {
+        let first = entry("begin", by, 1, fact);
+        Log {
+            folded: Conversation::begin(1, &first).unwrap(),
+            entries: vec![first],
+        }
+    }
+
+    fn group(by: &str, members: &[&str]) -> Log {
+        Log::begin(by, group("home", members))
+    }
+
+    /// Appends without asking first, as a writer does that was overtaken.
+    fn append(&mut self, name: &str, by: &str, fact: Fact) -> Result<u64, Fault> {
+        let number = self.entries.len() as u64 + 1;
+        let entry = entry(name, by, number, fact);
+        let checked = self.folded.check(&entry);
+        let applied = self.folded.apply(number, &entry);
+        assert_eq!(checked, applied, "check and apply agree");
+        self.entries.push(entry);
+        applied.map(|()| number)
+    }
+
+    fn say(&mut self, name: &str, by: &str) -> u64 {
+        self.append(name, by, said(text(name), None)).unwrap()
+    }
+
+    fn reply(&mut self, name: &str, by: &str, to: &str) -> Result<u64, Fault> {
+        self.append(name, by, said(text(name), Some(to)))
+    }
+
+    fn refused(&mut self, name: &str, by: &str, fact: Fact) -> Code {
+        self.append(name, by, fact).unwrap_err().code
+    }
+
+    fn list(&self, reader: &str, thread: Option<&str>, page: Page, limit: usize) -> Vec<String> {
+        self.folded
+            .list(&dot(reader), thread.map(id).as_ref(), page, limit)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id.to_string())
+            .collect()
+    }
+
+    fn all(&self, reader: &str) -> Vec<String> {
+        self.list(reader, None, Page::Newest, 1000)
+    }
+}
+
+fn entry(name: &str, by: &str, at: u64, fact: Fact) -> Entry {
+    Entry {
+        id: id(name),
+        by: dot(by),
+        at,
+        fact,
+    }
+}
+
+fn group(name: &str, members: &[&str]) -> Fact {
+    Fact::Group {
+        name: name.into(),
+        description: String::new(),
+        members: members.iter().map(|m| dot(m)).collect(),
+    }
+}
+
+fn said(blocks: Vec<Block>, reply_to: Option<&str>) -> Fact {
+    Fact::Said {
+        blocks,
+        reply_to: reply_to.map(id),
+    }
+}
+
+fn edited(message: &str, blocks: Vec<Block>) -> Fact {
+    Fact::Edited {
+        message: id(message),
+        blocks,
+    }
+}
+
+fn recalled(message: &str) -> Fact {
+    Fact::Recalled {
+        message: id(message),
+    }
+}
+
+fn added(members: &[&str]) -> Fact {
+    Fact::Added {
+        members: members.iter().map(|m| dot(m)).collect(),
+    }
+}
+
+#[test]
+fn only_those_in_it_write_or_read() {
+    let mut log = Log::group("ana", &["bo"]);
+    log.say("m1", "bo");
+    for fact in [
+        said(text("x"), None),
+        said(text("x"), Some("m1")),
+        edited("m1", text("x")),
+        recalled("m1"),
+        added(&["cy"]),
+    ] {
+        assert_eq!(log.refused("x", "cy", fact), Code::NotFound);
+    }
+    let cy = dot("cy");
+    let conversation = &log.folded;
+    assert_eq!(
+        conversation.message(&cy, &id("m1")).unwrap_err().code,
+        Code::NotFound
+    );
+    assert_eq!(
+        conversation
+            .list(&cy, None, Page::Newest, 9)
+            .unwrap_err()
+            .code,
+        Code::NotFound
+    );
+    assert_eq!(
+        conversation.unread(&cy, 0).unwrap_err().code,
+        Code::NotFound
+    );
+    assert!(!conversation.sees(&cy, 1));
+    assert_eq!(log.all("ana"), ["m1"]);
+}
+
+#[test]
+fn a_direct_conversation_stays_between_two() {
+    let mut log = Log::begin("ana", Fact::Direct { with: dot("bo") });
+    log.say("m1", "ana");
+    log.say("m2", "bo");
+    assert_eq!(log.refused("a", "ana", added(&["cy"])), Code::Direct);
+    assert_eq!(log.folded.members().len(), 2);
+    assert!(log.folded.group().is_none());
+
+    // With oneself: notes to keep.
+    let mut own = Log::begin("ana", Fact::Direct { with: dot("ana") });
+    own.say("n1", "ana");
+    assert_eq!(own.folded.members().len(), 1);
+}
+
+#[test]
+fn a_conversation_begins_first_and_once() {
+    let early = entry("m", "ana", 1, said(text("hi"), None));
+    assert!(Conversation::begin(1, &early).is_err());
+    let mut log = Log::group("ana", &[]);
+    assert_eq!(log.refused("g", "ana", group("again", &[])), Code::Conflict);
+    assert_eq!(log.folded.group().unwrap().name, "home");
+}
+
+#[test]
+fn someone_added_sees_it_from_there_on() {
+    let mut log = Log::group("ana", &["bo"]);
+    log.say("before", "ana");
+    log.append("a1", "bo", added(&["cy", "bo"])).unwrap();
+    log.say("after", "ana");
+    assert_eq!(log.all("bo"), ["before", "after"]);
+    assert_eq!(log.all("cy"), ["after"]);
+    assert_eq!(log.list("cy", None, Page::After(0), 9), ["after"]);
+    assert_eq!(log.list("cy", None, Page::Before(4), 9), [""; 0]);
+    assert_eq!(log.list("cy", None, Page::Before(1), 9), [""; 0]);
+    assert_eq!(log.folded.unread(&dot("cy"), 0).unwrap(), 1);
+    // Nor can they answer it, which would tell them it is there.
+    assert_eq!(
+        log.reply("r", "cy", "before").unwrap_err().code,
+        Code::NotFound
+    );
+    // Added again: they see no less, and no more.
+    log.append("a2", "ana", added(&["cy"])).unwrap();
+    assert_eq!(log.all("cy"), ["after"]);
+}
+
+#[test]
+fn a_tree_of_replies_is_one_thread() {
+    let mut log = Log::group("ana", &["bo"]);
+    log.say("root", "ana");
+    log.say("other", "ana");
+    log.reply("r1", "bo", "root").unwrap();
+    log.reply("r2", "ana", "r1").unwrap();
+    log.reply("r3", "bo", "root").unwrap();
+    let ana = dot("ana");
+    for (message, to) in [("r1", "root"), ("r2", "r1"), ("r3", "root")] {
+        let message = log.folded.message(&ana, &id(message)).unwrap();
+        assert_eq!(message.thread, Some(id("root")));
+        assert_eq!(message.reply_to, Some(id(to)));
+    }
+    assert_eq!(
+        log.list("bo", Some("root"), Page::Newest, 9),
+        ["root", "r1", "r2", "r3"]
+    );
+    assert_eq!(log.list("bo", Some("root"), Page::Newest, 2), ["r2", "r3"]);
+    assert_eq!(log.list("bo", Some("root"), Page::After(4), 1), ["r2"]);
+    assert_eq!(log.list("bo", Some("other"), Page::Newest, 9), [""; 0]);
+    let none = log
+        .folded
+        .list(&ana, Some(&id("nothing")), Page::Newest, 9)
+        .unwrap_err();
+    assert_eq!(none.code, Code::NotFound);
+    assert_eq!(
+        log.reply("r4", "bo", "nothing").unwrap_err().code,
+        Code::NotFound
+    );
+}
+
+#[test]
+fn only_its_writer_edits_a_message_and_so_often() {
+    let mut log = Log::group("ana", &["bo"]);
+    let first = log.say("m1", "ana");
+    assert_eq!(
+        log.refused("e", "bo", edited("m1", text("x"))),
+        Code::NotYours
+    );
+    let ana = dot("ana");
+    let mut last = first;
+    for n in 0..MAX_EDITS {
+        last = log
+            .append(&format!("e{n}"), "ana", edited("m1", mention("bo")))
+            .unwrap();
+    }
+    assert_eq!(
+        log.refused("more", "ana", edited("m1", text("x"))),
+        Code::TooManyEdits
+    );
+    let message = log.folded.message(&ana, &id("m1")).unwrap();
+    assert_eq!(message.number, first, "it stays where it was said");
+    assert_eq!(message.words, Some(last));
+    assert_eq!(message.edits, MAX_EDITS);
+    assert_eq!(message.edited_at, Some(last));
+    assert_eq!(message.mentions.dots, [dot("bo")]);
+}
+
+#[test]
+fn a_recall_leaves_the_message_and_takes_its_words() {
+    let mut log = Log::group("ana", &["bo"]);
+    log.append("m1", "ana", said(mention("bo"), None)).unwrap();
+    assert_eq!(log.refused("x", "bo", recalled("m1")), Code::NotYours);
+    assert_eq!(log.folded.unread(&dot("bo"), 0).unwrap(), 1);
+    log.append("c", "ana", recalled("m1")).unwrap();
+
+    let message = log.folded.message(&dot("bo"), &id("m1")).unwrap();
+    assert!(message.recalled());
+    assert!(message.mentions.dots.is_empty());
+    assert_eq!(log.all("bo"), ["m1"]);
+    assert_eq!(log.folded.unread(&dot("bo"), 0).unwrap(), 0);
+    assert_eq!(log.refused("c2", "ana", recalled("m1")), Code::Recalled);
+    log.reply("r", "bo", "m1").unwrap();
+}
+
+#[test]
+fn an_edit_a_recall_overtook_is_left_out_by_everyone() {
+    let mut log = Log::group("ana", &["bo"]);
+    log.say("m1", "ana");
+    // The edit was allowed when it was sent.
+    let edit = entry("e", "ana", 0, edited("m1", text("late")));
+    log.folded.check(&edit).unwrap();
+    log.append("c", "ana", recalled("m1")).unwrap();
+    assert_eq!(
+        log.append("e", "ana", edit.fact).unwrap_err().code,
+        Code::Recalled
+    );
+    log.say("m2", "bo");
+    assert_eq!(log.folded.newest(), 5);
+
+    // Folded again from the start, as a server does that restarts.
+    let mut again = Conversation::begin(1, &log.entries[0]).unwrap();
+    for (n, entry) in log.entries.iter().enumerate().skip(1) {
+        let _ = again.apply(n as u64 + 1, entry);
+    }
+    assert_eq!(again, log.folded);
+    assert!(again.message(&dot("bo"), &id("m1")).unwrap().recalled());
+}
+
+#[test]
+fn a_mention_is_of_someone_there() {
+    let mut log = Log::group("ana", &["bo"]);
+    assert_eq!(
+        log.refused("m", "ana", said(mention("cy"), None)),
+        Code::BadContent
+    );
+    log.append("a", "ana", added(&["cy"])).unwrap();
+    log.append("m1", "ana", said(mention("cy"), None)).unwrap();
+}
+
+#[test]
+fn pages_meet_and_leave_nothing_out() {
+    let mut log = Log::group("ana", &["bo"]);
+    let names: Vec<String> = (0..10).map(|n| format!("m{n}")).collect();
+    for (n, name) in names.iter().enumerate() {
+        log.say(name, "ana");
+        // Entries that are no messages lie between, and take numbers too.
+        log.append(&format!("a{n}"), "ana", added(&["bo"])).unwrap();
+    }
+    let number = |name: &str| log.folded.message(&dot("bo"), &id(name)).unwrap().number;
+    let mut back = log.list("bo", None, Page::Newest, 3);
+    assert_eq!(back, names[7..]);
+    loop {
+        let page = log.list("bo", None, Page::Before(number(&back[0])), 3);
+        if page.is_empty() {
+            break;
+        }
+        back.splice(0..0, page);
+    }
+    assert_eq!(back, names);
+
+    let mut on = Vec::new();
+    let mut after = 0;
+    loop {
+        let page = log.list("bo", None, Page::After(after), 4);
+        let Some(last) = page.last() else { break };
+        after = number(last);
+        on.extend(page);
+    }
+    assert_eq!(on, names);
+    assert_eq!(log.list("bo", None, Page::After(u64::MAX), 4), [""; 0]);
+}
+
+#[test]
+fn unread_is_what_others_said_since() {
+    let mut log = Log::group("ana", &["bo"]);
+    let first = log.say("m1", "ana");
+    log.say("m2", "bo");
+    log.say("m3", "ana");
+    let unread = |reader: &str, read| log.folded.unread(&dot(reader), read).unwrap();
+    assert_eq!(unread("bo", 0), 2);
+    assert_eq!(unread("bo", first), 1);
+    assert_eq!(unread("ana", 0), 1);
+    assert_eq!(unread("bo", u64::MAX), 0);
+    assert_eq!(log.folded.last(&dot("bo")).unwrap().unwrap().id, id("m3"));
+}
+
+#[test]
+fn a_conversation_has_so_many_members() {
+    let many: Vec<String> = (1..MAX_MEMBERS).map(|n| format!("d{n}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let mut log = Log::group("ana", &many);
+    assert_eq!(log.folded.members().len(), MAX_MEMBERS);
+    // Those there already count once.
+    log.append("a", "ana", added(&["d1", "ana"])).unwrap();
+    assert_eq!(
+        log.refused("b", "ana", added(&["one-more"])),
+        Code::TooManyMembers
+    );
+}
+
+#[test]
+fn a_group_is_named() {
+    for name in ["", " ", "a\nb", &"x".repeat(101)] {
+        let first = entry("g", "ana", 1, group(name, &[]));
+        assert_eq!(
+            Conversation::begin(1, &first).unwrap_err().code,
+            Code::BadContent
+        );
+    }
+    let first = entry("g", "ana", 1, group(&"家".repeat(100), &[]));
+    Conversation::begin(1, &first).unwrap();
+}
+
+#[test]
+fn a_retry_is_the_same_entry_whenever_it_comes() {
+    let first = entry("m", "ana", 1, said(text("hi"), None));
+    let again = entry("m", "ana", 9, said(text("hi"), None));
+    assert!(first.same(&again));
+    assert!(!first.same(&entry("m", "bo", 1, said(text("hi"), None))));
+    assert!(!first.same(&entry("m", "ana", 1, said(text("ho"), None))));
+}
+
+#[test]
+fn an_entry_reads_back_as_it_was_written() {
+    for (fact, json) in [
+        (
+            Fact::Direct { with: dot("bo") },
+            r#"{"id":"m","by":"ana","at":1,"fact":{"fact":"direct","with":"bo"}}"#,
+        ),
+        (
+            said(text("hi"), Some("m0")),
+            r#"{"id":"m","by":"ana","at":1,"fact":{"fact":"said","blocks":[{"type":"text","text":"hi"}],"reply_to":"m0"}}"#,
+        ),
+        (
+            recalled("m0"),
+            r#"{"id":"m","by":"ana","at":1,"fact":{"fact":"recalled","message":"m0"}}"#,
+        ),
+    ] {
+        let entry = entry("m", "ana", 1, fact);
+        assert_eq!(serde_json::to_string(&entry).unwrap(), json);
+        assert_eq!(serde_json::from_str::<Entry>(json).unwrap(), entry);
+    }
+}

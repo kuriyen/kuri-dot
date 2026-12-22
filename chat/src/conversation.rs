@@ -1,0 +1,406 @@
+//! A conversation: its log folded, and the rules an entry is held to.
+//!
+//! - Only those in a conversation write to it or read it. To anyone else it
+//!   is not found.
+//! - A direct conversation is between two dots and stays so; a dot may have
+//!   one with itself.
+//! - Someone added to a group sees it from the entry that added them on,
+//!   and nothing from before.
+//! - A tree of replies is one thread, named by the message at its root,
+//!   whichever message of the tree is answered.
+//! - A message is edited or recalled by whoever wrote it. Once recalled it
+//!   is not edited, and it can still be answered: the answers were said.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
+
+use crate::blocks::{self, Block, Mentions};
+use crate::entry::{Entry, Fact};
+use crate::fault::{Code, Fault};
+use crate::id::{Dot, MessageId};
+
+/// The most dots in one conversation.
+pub const MAX_MEMBERS: usize = 500;
+
+/// How often one message may be edited.
+pub const MAX_EDITS: u32 = 20;
+
+/// The longest name of a group, and the longest description, in characters.
+pub const MAX_NAME: usize = 100;
+pub const MAX_DESCRIPTION: usize = 1000;
+
+/// A conversation as its log says up to some number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conversation {
+    /// What a group is called; `None` for a direct conversation.
+    group: Option<Group>,
+    made_by: Dot,
+    made_at: u64,
+    /// Who is in it, each with the first number they see.
+    members: BTreeMap<Dot, u64>,
+    messages: BTreeMap<MessageId, Message>,
+    /// The messages in the log's order.
+    order: BTreeMap<u64, MessageId>,
+    /// Each thread's messages in the log's order, its root among them.
+    threads: BTreeMap<MessageId, BTreeSet<u64>>,
+    newest: u64,
+}
+
+/// What a group is called.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group {
+    pub name: String,
+    pub description: String,
+}
+
+/// What is known of a message without its words, which stay in the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    pub id: MessageId,
+    /// Its number in the log.
+    pub number: u64,
+    pub by: Dot,
+    pub at: u64,
+    pub reply_to: Option<MessageId>,
+    /// The thread it is in: the id of the message at the root of its tree.
+    /// `None` for a message that answers nothing.
+    pub thread: Option<MessageId>,
+    pub mentions: Mentions,
+    /// The number of the entry that holds its words now, its own or its
+    /// last edit's; `None` once it is recalled.
+    pub words: Option<u64>,
+    pub edits: u32,
+    /// When it was last edited.
+    pub edited_at: Option<u64>,
+}
+
+impl Message {
+    pub fn recalled(&self) -> bool {
+        self.words.is_none()
+    }
+}
+
+/// Which messages to list. Either way they come oldest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    /// The newest there are.
+    Newest,
+    /// The newest of those before this number.
+    Before(u64),
+    /// The oldest of those after this number.
+    After(u64),
+}
+
+impl Conversation {
+    /// The conversation its log's first entry, numbered `number`, begins.
+    pub fn begin(number: u64, entry: &Entry) -> Result<Conversation, Fault> {
+        let (group, others) = match &entry.fact {
+            Fact::Direct { with } => (None, std::slice::from_ref(with)),
+            Fact::Group {
+                name,
+                description,
+                members,
+            } => {
+                check_group(name, description)?;
+                let group = Group {
+                    name: name.clone(),
+                    description: description.clone(),
+                };
+                (Some(group), members.as_slice())
+            }
+            _ => {
+                return Err(Fault::new(
+                    Code::NotFound,
+                    "a conversation begins before anything is said in it",
+                ));
+            }
+        };
+        let members: BTreeMap<Dot, u64> = others
+            .iter()
+            .chain([&entry.by])
+            .map(|dot| (dot.clone(), number))
+            .collect();
+        check_count(members.len())?;
+        Ok(Conversation {
+            group,
+            made_by: entry.by.clone(),
+            made_at: entry.at,
+            members,
+            messages: BTreeMap::new(),
+            order: BTreeMap::new(),
+            threads: BTreeMap::new(),
+            newest: number,
+        })
+    }
+
+    /// Whether `entry` would be allowed now. An entry is checked before it
+    /// is written, so that hardly any is ever refused in the log.
+    pub fn check(&self, entry: &Entry) -> Result<(), Fault> {
+        let since = self.since(&entry.by)?;
+        match &entry.fact {
+            Fact::Direct { .. } | Fact::Group { .. } => Err(Fault::new(
+                Code::Conflict,
+                "the conversation has begun already",
+            )),
+            Fact::Added { members } => {
+                if self.group.is_none() {
+                    return Err(Fault::new(
+                        Code::Direct,
+                        "a direct conversation is between two; make a group",
+                    ));
+                }
+                let new: BTreeSet<&Dot> = members
+                    .iter()
+                    .filter(|dot| !self.members.contains_key(dot))
+                    .collect();
+                check_count(self.members.len() + new.len())
+            }
+            Fact::Said { blocks, reply_to } => {
+                if self.messages.contains_key(&entry.id) {
+                    return Err(Fault::new(
+                        Code::Conflict,
+                        format!("{} is a message already", entry.id),
+                    ));
+                }
+                if let Some(to) = reply_to {
+                    self.seen(since, to)?;
+                }
+                self.check_blocks(blocks)
+            }
+            Fact::Edited { message, blocks } => {
+                let message = self.own(&entry.by, since, message)?;
+                if message.edits >= MAX_EDITS {
+                    return Err(Fault::new(
+                        Code::TooManyEdits,
+                        format!("{} was edited {MAX_EDITS} times", message.id),
+                    ));
+                }
+                self.check_blocks(blocks)
+            }
+            Fact::Recalled { message } => self.own(&entry.by, since, message).map(|_| ()),
+        }
+    }
+
+    /// Makes the change `entry` says, written as `number`, if it is allowed
+    /// where it stands. If not, only the newest number changes: the log
+    /// holds the entry, and everyone who folds the log leaves it out.
+    pub fn apply(&mut self, number: u64, entry: &Entry) -> Result<(), Fault> {
+        debug_assert!(number > self.newest);
+        self.newest = number;
+        self.check(entry)?;
+        match &entry.fact {
+            Fact::Direct { .. } | Fact::Group { .. } => {
+                unreachable!("refused by check: a conversation begins once")
+            }
+            Fact::Added { members } => {
+                for dot in members {
+                    self.members.entry(dot.clone()).or_insert(number);
+                }
+            }
+            Fact::Said { blocks, reply_to } => {
+                let thread = reply_to.as_ref().map(|to| {
+                    let to = &self.messages[to];
+                    to.thread.as_ref().unwrap_or(&to.id).clone()
+                });
+                if let Some(root) = &thread {
+                    let first = self.messages[root].number;
+                    self.threads
+                        .entry(root.clone())
+                        .or_insert_with(|| BTreeSet::from([first]))
+                        .insert(number);
+                }
+                self.order.insert(number, entry.id.clone());
+                self.messages.insert(
+                    entry.id.clone(),
+                    Message {
+                        id: entry.id.clone(),
+                        number,
+                        by: entry.by.clone(),
+                        at: entry.at,
+                        reply_to: reply_to.clone(),
+                        thread,
+                        mentions: Mentions::of(blocks),
+                        words: Some(number),
+                        edits: 0,
+                        edited_at: None,
+                    },
+                );
+            }
+            Fact::Edited { message, blocks } => {
+                let message = self.messages.get_mut(message).expect("checked");
+                message.words = Some(number);
+                message.mentions = Mentions::of(blocks);
+                message.edits += 1;
+                message.edited_at = Some(entry.at);
+            }
+            Fact::Recalled { message } => {
+                let message = self.messages.get_mut(message).expect("checked");
+                message.words = None;
+                message.mentions = Mentions::default();
+            }
+        }
+        Ok(())
+    }
+
+    /// What the group is called; `None` for a direct conversation.
+    pub fn group(&self) -> Option<&Group> {
+        self.group.as_ref()
+    }
+
+    pub fn made_by(&self) -> &Dot {
+        &self.made_by
+    }
+
+    pub fn made_at(&self) -> u64 {
+        self.made_at
+    }
+
+    /// Who is in it.
+    pub fn members(&self) -> impl ExactSizeIterator<Item = &Dot> {
+        self.members.keys()
+    }
+
+    /// The newest number folded, an entry left out included.
+    pub fn newest(&self) -> u64 {
+        self.newest
+    }
+
+    /// Whether `reader` sees what the log holds under `number`.
+    pub fn sees(&self, reader: &Dot, number: u64) -> bool {
+        self.members
+            .get(reader)
+            .is_some_and(|&since| number >= since)
+    }
+
+    /// The message, if `reader` sees it.
+    pub fn message(&self, reader: &Dot, id: &MessageId) -> Result<&Message, Fault> {
+        self.seen(self.since(reader)?, id)
+    }
+
+    /// The last message `reader` sees, which is when it was last active.
+    pub fn last(&self, reader: &Dot) -> Result<Option<&Message>, Fault> {
+        Ok(self.list(reader, None, Page::Newest, 1)?.pop())
+    }
+
+    /// Up to `limit` of the messages `reader` sees, oldest first: of the
+    /// whole conversation, or of the `thread` named by its root.
+    pub fn list(
+        &self,
+        reader: &Dot,
+        thread: Option<&MessageId>,
+        page: Page,
+        limit: usize,
+    ) -> Result<Vec<&Message>, Fault> {
+        let since = self.since(reader)?;
+        let (from, to) = match page {
+            Page::Newest => (Bound::Included(since), Bound::Unbounded),
+            // At `since` or below there is nothing left to see; a range that
+            // ends before it begins is not one `BTreeMap` takes.
+            Page::Before(number) if number <= since => return Ok(Vec::new()),
+            Page::Before(number) => (Bound::Included(since), Bound::Excluded(number)),
+            Page::After(number) if number >= since => (Bound::Excluded(number), Bound::Unbounded),
+            Page::After(_) => (Bound::Included(since), Bound::Unbounded),
+        };
+        let numbers: Box<dyn DoubleEndedIterator<Item = u64>> = match thread {
+            None => Box::new(self.order.range((from, to)).map(|(&number, _)| number)),
+            Some(root) => match self.threads.get(root) {
+                Some(numbers) => Box::new(numbers.range((from, to)).copied()),
+                // Not answered yet, or no message's id at all.
+                None => return self.seen(since, root).map(|_| Vec::new()),
+            },
+        };
+        let mut numbers: Vec<u64> = match page {
+            Page::After(_) => numbers.take(limit).collect(),
+            Page::Newest | Page::Before(_) => numbers.rev().take(limit).collect(),
+        };
+        numbers.sort_unstable();
+        Ok(numbers
+            .into_iter()
+            .map(|number| &self.messages[&self.order[&number]])
+            .collect())
+    }
+
+    /// How many messages after `read` `reader` has yet to see: others', and
+    /// not those taken back.
+    pub fn unread(&self, reader: &Dot, read: u64) -> Result<usize, Fault> {
+        let since = self.since(reader)?;
+        Ok(self
+            .order
+            .range(since.max(read.saturating_add(1))..)
+            .map(|(_, id)| &self.messages[id])
+            .filter(|message| message.by != *reader && !message.recalled())
+            .count())
+    }
+
+    /// The first number `dot` sees; not found if they are not in here.
+    fn since(&self, dot: &Dot) -> Result<u64, Fault> {
+        self.members
+            .get(dot)
+            .copied()
+            .ok_or_else(|| Fault::new(Code::NotFound, "no such conversation"))
+    }
+
+    /// The message, if someone who sees from `since` on sees it.
+    fn seen(&self, since: u64, id: &MessageId) -> Result<&Message, Fault> {
+        self.messages
+            .get(id)
+            .filter(|message| message.number >= since)
+            .ok_or_else(|| Fault::new(Code::NotFound, format!("no message {id}")))
+    }
+
+    /// The message, if it is `dot`'s and was not recalled.
+    fn own(&self, dot: &Dot, since: u64, id: &MessageId) -> Result<&Message, Fault> {
+        let message = self.seen(since, id)?;
+        if message.by != *dot {
+            return Err(Fault::new(
+                Code::NotYours,
+                format!("{id} is another's message"),
+            ));
+        }
+        if message.recalled() {
+            return Err(Fault::new(Code::Recalled, format!("{id} was recalled")));
+        }
+        Ok(message)
+    }
+
+    fn check_blocks(&self, blocks: &[Block]) -> Result<(), Fault> {
+        blocks::check(blocks)?;
+        match Mentions::of(blocks)
+            .dots
+            .iter()
+            .find(|dot| !self.members.contains_key(dot))
+        {
+            None => Ok(()),
+            Some(dot) => Err(Fault::new(
+                Code::BadContent,
+                format!("{dot} is not in the conversation, so cannot be mentioned"),
+            )),
+        }
+    }
+}
+
+fn check_count(members: usize) -> Result<(), Fault> {
+    if members > MAX_MEMBERS {
+        return Err(Fault::new(
+            Code::TooManyMembers,
+            format!("{members} members, over {MAX_MEMBERS}"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_group(name: &str, description: &str) -> Result<(), Fault> {
+    let bad = |why: String| Err(Fault::new(Code::BadContent, why));
+    if name.trim().is_empty() || name.chars().any(char::is_control) {
+        return bad("a group has a name, on one line".into());
+    }
+    if name.chars().count() > MAX_NAME {
+        return bad(format!("the name is over {MAX_NAME} characters"));
+    }
+    if description.chars().count() > MAX_DESCRIPTION {
+        return bad(format!(
+            "the description is over {MAX_DESCRIPTION} characters"
+        ));
+    }
+    Ok(())
+}
