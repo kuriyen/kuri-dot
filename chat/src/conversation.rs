@@ -324,12 +324,14 @@ impl Conversation {
                         .insert(number);
                 }
                 self.order.insert(number, entry.id.clone());
+                // The very same one for all they say, which is kept once.
+                let (by, _) = self.members.get_key_value(&entry.by).expect("checked");
                 self.messages.insert(
                     entry.id.clone(),
                     Message {
                         id: entry.id.clone(),
                         number,
-                        by: entry.by.clone(),
+                        by: by.clone(),
                         at: entry.at,
                         reply_to: reply_to.clone(),
                         thread,

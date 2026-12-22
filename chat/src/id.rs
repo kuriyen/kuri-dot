@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
@@ -14,7 +15,7 @@ use crate::fault::{Code, Fault};
 /// The host must never give one dot's id to another: a conversation says who
 /// wrote what by it, long after the dot is gone.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Dot(String);
+pub struct Dot(Arc<str>);
 
 /// What a writer named its message, or any other entry it wrote: 1 to 64
 /// bytes of `A-Z`, `a-z`, `0-9`, `-` and `_`.
@@ -24,7 +25,7 @@ pub struct Dot(String);
 /// that is how a retry is written once. Replies, edits and recalls name a
 /// message by it and never by its number, which is only one log's.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct MessageId(String);
+pub struct MessageId(Arc<str>);
 
 /// A conversation. Worked out, never picked: see [`ConversationId::direct`]
 /// and [`ConversationId::group`].
@@ -117,7 +118,7 @@ impl FromStr for Dot {
                 format!("{s:?} is not a dot: 1 to 128 bytes, no control characters"),
             ));
         }
-        Ok(Dot(s.to_owned()))
+        Ok(Dot(s.into()))
     }
 }
 
@@ -134,7 +135,7 @@ impl FromStr for MessageId {
                 format!("{s:?} is not a message's id: 1 to 64 bytes of A-Z, a-z, 0-9, - and _"),
             ));
         }
-        Ok(MessageId(s.to_owned()))
+        Ok(MessageId(s.into()))
     }
 }
 

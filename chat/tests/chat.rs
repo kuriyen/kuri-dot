@@ -1347,3 +1347,119 @@ async fn a_sweep_takes_what_no_message_has() {
     let again = home.say_photo(&group, "m2", second).await.unwrap();
     assert!(again.recalled);
 }
+
+/// A store that takes its time: others go on whenever it is asked. While
+/// `held` it answers nobody who reads a log.
+#[derive(Default)]
+struct Slow {
+    store: Memory,
+    held: tokio::sync::RwLock<()>,
+    asked: AtomicU64,
+}
+
+impl Store for Slow {
+    fn append<'a>(&'a self, log: &'a str, id: &'a str, body: &'a str) -> Answer<'a, u64> {
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            let number = self.store.append(log, id, body).await;
+            tokio::task::yield_now().await;
+            number
+        })
+    }
+
+    fn read<'a>(&'a self, log: &'a str, after: u64, limit: usize) -> Answer<'a, Vec<Row>> {
+        Box::pin(async move {
+            let _held = self.held.read().await;
+            tokio::task::yield_now().await;
+            self.store.read(log, after, limit).await
+        })
+    }
+
+    fn changes(&self, after: u64, limit: usize) -> Answer<'_, Vec<Change>> {
+        Box::pin(async move {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            self.store.changes(after, limit).await
+        })
+    }
+
+    fn changed(&self, after: u64) -> Answer<'_, ()> {
+        self.store.changed(after)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_who_speak_at_once_are_each_heard_once() {
+    let home = Arc::new(Home::over(Arc::new(Slow::default())));
+    let group = home.group("ana", &["bo", "cy"]).await;
+    let mut said = tokio::task::JoinSet::new();
+    for n in 0..200 {
+        let (home, group) = (home.clone(), group.clone());
+        said.spawn(async move {
+            // Each twice, as a retry that does not wait for an answer.
+            let by = ["ana", "bo", "cy"][n / 2 % 3];
+            home.say(&group, by, &format!("m{}", n / 2)).await
+        });
+    }
+    let mut heard = Vec::new();
+    while let Some(message) = said.join_next().await {
+        heard.push(message.unwrap().id);
+    }
+    heard.sort();
+    heard.dedup();
+    assert_eq!(heard.len(), 100);
+    assert_eq!(home.get("ana", &group).await.place.0, "101");
+    // Another server reads the very same.
+    let messages = Messages {
+        conversation: group,
+        thread: None,
+        before: None,
+        after: None,
+        limit: Some(100),
+    };
+    let here = home.chat.messages(&dot("ana"), messages.clone()).await;
+    let there = home.another().messages(&dot("ana"), messages).await;
+    assert_eq!(here.as_ref().unwrap().messages.len(), 100);
+    assert_eq!(here.unwrap(), there.unwrap());
+}
+
+#[tokio::test]
+async fn many_who_ask_at_once_ask_the_store_once_or_twice() {
+    let slow = Arc::new(Slow::default());
+    let home = Arc::new(Home::over(slow.clone()));
+    let group = home.group("ana", &["bo"]).await;
+    let before = slow.asked.load(Ordering::SeqCst);
+    let mut asked = tokio::task::JoinSet::new();
+    for _ in 0..100 {
+        let (home, group) = (home.clone(), group.clone());
+        asked.spawn(async move { home.get("bo", &group).await });
+    }
+    while let Some(view) = asked.join_next().await {
+        view.unwrap();
+    }
+    let times = slow.asked.load(Ordering::SeqCst) - before;
+    assert!(times <= 2, "{times} times");
+}
+
+#[tokio::test]
+async fn nobody_waits_for_what_another_reads() {
+    let slow = Arc::new(Slow::default());
+    let home = Arc::new(Home::over(slow.clone()));
+    let group = home.group("ana", &["bo"]).await;
+    let empty = home.group("bo", &[]).await;
+    home.say(&group, "ana", "m").await;
+
+    // The disk does not answer whoever reads what was said.
+    let held = slow.held.write().await;
+    let reading = {
+        let (home, group) = (home.clone(), group.clone());
+        tokio::spawn(async move { home.get("ana", &group).await })
+    };
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!reading.is_finished());
+    assert_eq!(home.get("bo", &empty).await.last, None);
+    drop(held);
+    assert!(reading.await.unwrap().last.is_some());
+}
