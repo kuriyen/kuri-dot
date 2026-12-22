@@ -20,7 +20,7 @@ pub enum Code {
     BadName,
     /// No such person, device, service or ticket in the household now.
     NotFound,
-    /// The name was given to a person once already. A name is never given
+    /// The name was given to a person or an agent once already. A name is never given
     /// twice, so a new person can never inherit what an old one left.
     NameUsed,
     /// The device, service, ticket or grant is there already.
@@ -30,8 +30,8 @@ pub enum Code {
     NoChange,
     /// The change would leave the household with no owner.
     LastOwner,
-    /// An owner is an adult: a minor cannot be made one, nor an owner made
-    /// a minor.
+    /// An owner is an adult, and so is whoever has agents: a minor cannot be
+    /// made one, nor one made a minor.
     MinorOwner,
     /// A write named a number that is no longer the newest; the detail
     /// names the newest.

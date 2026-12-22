@@ -22,19 +22,24 @@ the home's gateway puts on each request, and the gateway's copy is filled
 from kuri-dot, never the other way round.
 
 It is a numbered log of changes: a person added or removed, said to be a
-minor or an owner, a pairing ticket issued or withdrawn, a device paired or
+minor or an owner, called something, an agent added or removed, a pairing ticket issued or withdrawn, a device paired or
 removed, a service added, removed, given to a person or taken back. Each
 change is checked against the household as the log says so far, and the
 rules are kuri-dot's, so the household reads the same to whoever folds it:
 
-- A name once given to a person is never given again.
+- A name once given to someone is never given again.
 - Every change says every claim: a person is added with `minor` and
   `owner` both, never a default.
+- An agent is one adult's, and shares the names with the people: a name
+  given to either is never given again. It goes with its person. A minor may
+  not reach agents until an owner says so.
+- What someone is called (`display`) may change, and two may be called the
+  same. An account outside the home is at most one person's.
 - An owner is an adult. Once there is anyone, there is an owner: the first
   person is one, and the last cannot be removed or stop being one.
 - A device is paired from a ticket written first, for one person and one
   role, and the ticket pairs one device.
-- Removing a person takes their devices, their tickets and what they were
+- Removing a person takes their agents, their devices, their tickets and what they were
   given; their name stays used.
 
 Only the home's setup service reads and writes it: a request whose claims

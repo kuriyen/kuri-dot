@@ -1,5 +1,6 @@
 //! The household: who lives in the home, who among them is under age and
-//! who is an owner, their devices, and the services each may use.
+//! who is an owner, their agents, their devices, and the services each may
+//! use.
 //!
 //! It is kept as a numbered log of [`Change`]s. [`Household`] is the log
 //! folded up to some number: [`Household::apply`] checks one change against
@@ -8,7 +9,8 @@
 //!
 //! Every rule a change is checked against is here, so the same household is
 //! the same whoever folds it:
-//! - A name once given to a person is never given again.
+//! - A name once given to a person or an agent is never given again to
+//!   either.
 //! - A person is a minor until said otherwise, and every change says it: a
 //!   person added names `minor` and `owner` both, with no default.
 //! - An owner is an adult.
@@ -17,8 +19,14 @@
 //!   Otherwise no one could reach setup again.
 //! - A device is paired from a ticket written here first, for one person and
 //!   one role, and the ticket pairs only that one device.
-//! - Removing a person takes their devices, their tickets and what they were
-//!   given with them; removing a service takes it from everyone.
+//! - An agent is one person's, an adult's, and is no person: nothing is
+//!   given to it, and no device is paired as it. A minor may not reach
+//!   agents until an owner says so.
+//! - A person has at most one account outside the home, and an account is at
+//!   most one person's.
+//! - Removing a person takes their agents, their devices, their tickets and
+//!   what they were given with them; removing a service takes it from
+//!   everyone.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -114,6 +122,65 @@ impl FromStr for TicketId {
     }
 }
 
+/// What people call a person or an agent: 1 to 64 characters on one line,
+/// in any script. Two may be called the same: it says nothing of who is who.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Display(String);
+
+impl Display {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for Display {
+    type Err = Fault;
+
+    fn from_str(s: &str) -> Result<Display, Fault> {
+        // These turn the text after them around, and could make one name
+        // look like another, or what stands beside it.
+        let turns = |c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        let fits = !s.is_empty()
+            && s.trim() == s
+            && s.chars().count() <= 64
+            && !s.chars().any(|c| c.is_control() || turns(c));
+        if fits {
+            Ok(Display(s.to_owned()))
+        } else {
+            Err(Fault::new(
+                Code::BadName,
+                format!("{s:?} is not what to call someone: 1 to 64 characters on one line"),
+            ))
+        }
+    }
+}
+
+/// An account outside the home, by the id its own service never gives to
+/// another: 1 to 128 bytes, no spaces. Kept and compared, never read.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Account(String);
+
+impl Account {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for Account {
+    type Err = Fault;
+
+    fn from_str(s: &str) -> Result<Account, Fault> {
+        let odd = |c: char| c.is_control() || c.is_whitespace();
+        if s.is_empty() || s.len() > 128 || s.chars().any(odd) {
+            return Err(Fault::new(
+                Code::BadName,
+                format!("{s:?} is not an account's id: 1 to 128 bytes, no spaces"),
+            ));
+        }
+        Ok(Account(s.to_owned()))
+    }
+}
+
 macro_rules! text_serde {
     ($($t:ty),*) => {$(
         impl fmt::Display for $t {
@@ -139,7 +206,7 @@ macro_rules! text_serde {
     )*};
 }
 
-text_serde!(Name, Device, TicketId);
+text_serde!(Name, Device, TicketId, Display, Account);
 
 /// What a device is paired as. It never changes: a device paired as one
 /// role is removed and another paired to use it as another.
@@ -166,13 +233,32 @@ pub enum Change {
         minor: bool,
         owner: bool,
     },
-    /// A person is removed, with their devices, their tickets not yet used
-    /// and the services they were given. Their name stays used.
+    /// A person is removed, with their agents, their devices, their tickets
+    /// not yet used and the services they were given. The names stay used.
     RemovePerson { person: Name },
     /// A person is said to be under age, or not.
     SetMinor { person: Name, minor: bool },
     /// A person is made an owner, or stops being one.
     SetOwner { person: Name, owner: bool },
+    /// What a person or an agent is called, or no longer anything but their
+    /// name.
+    SetDisplay {
+        name: Name,
+        #[serde(deserialize_with = "said")]
+        display: Option<Display>,
+    },
+    /// A person is the one who has this account outside the home, or none.
+    SetAccount {
+        person: Name,
+        #[serde(deserialize_with = "said")]
+        account: Option<Account>,
+    },
+    /// An agent of a person's is added.
+    AddAgent { agent: Name, of: Name },
+    /// An agent is removed. Its name stays used.
+    RemoveAgent { agent: Name },
+    /// A minor may reach agents, or may not, as before anyone said so.
+    SetAgents { person: Name, allowed: bool },
     /// The gateway issued a ticket that pairs one device for this person and
     /// role, good until `expires` (Unix seconds). Whether it is redeemed in
     /// time is the gateway's to judge; this records whose it is.
@@ -199,6 +285,12 @@ pub enum Change {
     Revoke { person: Name, service: Name },
 }
 
+/// Reads a value that may be null and may not be left out: a change that
+/// forgot it would clear what is there.
+fn said<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    Option::deserialize(d)
+}
+
 /// A person in the household.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
@@ -208,6 +300,19 @@ pub struct Member {
     /// service the home runs; these are the ones they keep if they stop
     /// being one.
     pub services: BTreeSet<Name>,
+    pub display: Option<Display>,
+    pub account: Option<Account>,
+    /// Whether they may reach agents: an adult may, a minor once an owner
+    /// has said so.
+    pub agents: bool,
+}
+
+/// An agent in the household.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Agent {
+    /// The person whose it is.
+    pub of: Name,
+    pub display: Option<Display>,
 }
 
 /// A paired device.
@@ -229,8 +334,9 @@ pub struct Ticket {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Household {
     pub persons: BTreeMap<Name, Member>,
-    /// Every name ever given to a person, the names of persons removed
-    /// included.
+    pub agents: BTreeMap<Name, Agent>,
+    /// Every name ever given to a person or an agent, the names of those
+    /// removed included.
     pub used: BTreeSet<Name>,
     pub devices: BTreeMap<Device, Paired>,
     pub tickets: BTreeMap<TicketId, Ticket>,
@@ -247,12 +353,7 @@ impl Household {
                 minor,
                 owner,
             } => {
-                if self.used.contains(person) {
-                    return Err(Fault::new(
-                        Code::NameUsed,
-                        format!("{person} was given to someone already"),
-                    ));
-                }
+                self.unused(person)?;
                 if *minor && *owner {
                     return Err(minor_owner(person));
                 }
@@ -269,6 +370,9 @@ impl Household {
                         minor: *minor,
                         owner: *owner,
                         services: BTreeSet::new(),
+                        display: None,
+                        account: None,
+                        agents: !minor,
                     },
                 );
             }
@@ -278,6 +382,7 @@ impl Household {
                     self.another_owner(person)?;
                 }
                 self.persons.remove(person);
+                self.agents.retain(|_, a| &a.of != person);
                 self.devices.retain(|_, d| &d.person != person);
                 self.tickets.retain(|_, t| &t.person != person);
             }
@@ -292,7 +397,12 @@ impl Household {
                 if *minor && member.owner {
                     return Err(minor_owner(person));
                 }
-                self.member(person).minor = *minor;
+                if *minor && self.agents.values().any(|a| &a.of == person) {
+                    return Err(minor_agent(person));
+                }
+                let member = self.member(person);
+                member.minor = *minor;
+                member.agents = !minor;
             }
             Change::SetOwner { person, owner } => {
                 let member = self.person(person)?;
@@ -309,6 +419,61 @@ impl Household {
                     self.another_owner(person)?;
                 }
                 self.member(person).owner = *owner;
+            }
+            Change::SetDisplay { name, display } => {
+                let called = match (self.persons.get_mut(name), self.agents.get_mut(name)) {
+                    (Some(person), _) => &mut person.display,
+                    (None, Some(agent)) => &mut agent.display,
+                    (None, None) => return Err(nobody(name)),
+                };
+                if called == display {
+                    return Err(no_change(name, "called that"));
+                }
+                called.clone_from(display);
+            }
+            Change::SetAccount { person, account } => {
+                if self.person(person)?.account == *account {
+                    return Err(no_change(person, "said to have that account"));
+                }
+                if account.is_some() && self.persons.values().any(|m| m.account == *account) {
+                    return Err(Fault::new(
+                        Code::Conflict,
+                        "the account is another person's already",
+                    ));
+                }
+                self.member(person).account.clone_from(account);
+            }
+            Change::AddAgent { agent, of } => {
+                self.unused(agent)?;
+                if self.person(of)?.minor {
+                    return Err(minor_agent(of));
+                }
+                self.used.insert(agent.clone());
+                self.agents.insert(
+                    agent.clone(),
+                    Agent {
+                        of: of.clone(),
+                        display: None,
+                    },
+                );
+            }
+            Change::RemoveAgent { agent } => {
+                if self.agents.remove(agent).is_none() {
+                    return Err(Fault::new(Code::NotFound, format!("no agent {agent}")));
+                }
+            }
+            Change::SetAgents { person, allowed } => {
+                let member = self.person(person)?;
+                if !member.minor {
+                    return Err(no_change(person, "an adult, who may reach agents"));
+                }
+                if member.agents == *allowed {
+                    return Err(no_change(
+                        person,
+                        if *allowed { "allowed" } else { "not allowed" },
+                    ));
+                }
+                self.member(person).agents = *allowed;
             }
             Change::IssueTicket {
                 ticket,
@@ -394,9 +559,17 @@ impl Household {
     }
 
     fn person(&self, person: &Name) -> Result<&Member, Fault> {
-        self.persons
-            .get(person)
-            .ok_or_else(|| Fault::new(Code::NotFound, format!("no {person} in the household")))
+        self.persons.get(person).ok_or_else(|| nobody(person))
+    }
+
+    fn unused(&self, name: &Name) -> Result<(), Fault> {
+        if self.used.contains(name) {
+            return Err(Fault::new(
+                Code::NameUsed,
+                format!("{name} was given to someone already"),
+            ));
+        }
+        Ok(())
     }
 
     fn member(&mut self, person: &Name) -> &mut Member {
@@ -434,6 +607,17 @@ impl Household {
             ))
         }
     }
+}
+
+fn nobody(name: &Name) -> Fault {
+    Fault::new(Code::NotFound, format!("no {name} in the household"))
+}
+
+fn minor_agent(person: &Name) -> Fault {
+    Fault::new(
+        Code::MinorOwner,
+        format!("{person} cannot be a minor and have agents"),
+    )
 }
 
 fn minor_owner(person: &Name) -> Fault {
@@ -741,6 +925,147 @@ mod tests {
         assert!(h.persons[&n("bo")].services.is_empty());
         assert!(h.services.contains(&drive()));
         assert_eq!(refused(&mut h, revoke), Code::NotFound);
+    }
+
+    fn agent(agent: &str, of: &str) -> Change {
+        Change::AddAgent {
+            agent: n(agent),
+            of: n(of),
+        }
+    }
+
+    #[test]
+    fn an_agent_is_one_adults_and_goes_with_them() {
+        let mut h = home();
+        h.apply(&add("cy", false, true)).unwrap();
+        assert_eq!(refused(&mut h, agent("helper", "bo")), Code::MinorOwner);
+        assert_eq!(refused(&mut h, agent("helper", "di")), Code::NotFound);
+        assert_eq!(refused(&mut h, agent("bo", "ana")), Code::NameUsed);
+        h.apply(&agent("helper", "ana")).unwrap();
+        h.apply(&agent("other", "cy")).unwrap();
+        assert_eq!(refused(&mut h, add("helper", false, false)), Code::NameUsed);
+
+        // No person: it is given nothing, and no device is paired as it.
+        h.apply(&Change::AddService {
+            service: n("drive"),
+        })
+        .unwrap();
+        let grant = Change::Grant {
+            person: n("helper"),
+            service: n("drive"),
+        };
+        assert_eq!(refused(&mut h, grant), Code::NotFound);
+        let pair = Change::IssueTicket {
+            ticket: t("T1"),
+            person: n("helper"),
+            role: Role::App,
+            expires: 600,
+        };
+        assert_eq!(refused(&mut h, pair), Code::NotFound);
+        assert_eq!(refused(&mut h, agent("sub", "helper")), Code::NotFound);
+
+        h.apply(&Change::SetOwner {
+            person: n("ana"),
+            owner: false,
+        })
+        .unwrap();
+        let minor = Change::SetMinor {
+            person: n("ana"),
+            minor: true,
+        };
+        assert_eq!(refused(&mut h, minor), Code::MinorOwner);
+
+        h.apply(&Change::RemovePerson { person: n("ana") }).unwrap();
+        assert_eq!(h.agents.keys().collect::<Vec<_>>(), [&n("other")]);
+        assert_eq!(refused(&mut h, agent("helper", "cy")), Code::NameUsed);
+        let remove = Change::RemoveAgent { agent: n("other") };
+        h.apply(&remove).unwrap();
+        assert_eq!(refused(&mut h, remove), Code::NotFound);
+        assert_eq!(refused(&mut h, agent("other", "cy")), Code::NameUsed);
+    }
+
+    #[test]
+    fn a_minor_reaches_agents_once_allowed_and_not_after_growing_down() {
+        let mut h = home();
+        let allow = |person: &str, allowed| Change::SetAgents {
+            person: n(person),
+            allowed,
+        };
+        let minor = |minor| Change::SetMinor {
+            person: n("bo"),
+            minor,
+        };
+        let may = |h: &Household, person: &str| h.persons[&n(person)].agents;
+        assert!(may(&h, "ana") && !may(&h, "bo"));
+        assert_eq!(refused(&mut h, allow("ana", false)), Code::NoChange);
+        assert_eq!(refused(&mut h, allow("bo", false)), Code::NoChange);
+        h.apply(&allow("bo", true)).unwrap();
+        assert!(may(&h, "bo"));
+        h.apply(&allow("bo", false)).unwrap();
+        h.apply(&minor(false)).unwrap();
+        assert!(may(&h, "bo"));
+        h.apply(&minor(true)).unwrap();
+        assert!(!may(&h, "bo"));
+    }
+
+    #[test]
+    fn an_account_is_one_persons_at_most() {
+        let mut h = home();
+        let set = |person: &str, account: Option<&str>| Change::SetAccount {
+            person: n(person),
+            account: account.map(|a| a.parse().unwrap()),
+        };
+        h.apply(&set("ana", Some("a-1"))).unwrap();
+        assert_eq!(refused(&mut h, set("ana", Some("a-1"))), Code::NoChange);
+        assert_eq!(refused(&mut h, set("bo", Some("a-1"))), Code::Conflict);
+        assert_eq!(refused(&mut h, set("bo", None)), Code::NoChange);
+        h.apply(&set("bo", Some("b-1"))).unwrap();
+        h.apply(&set("ana", None)).unwrap();
+        h.apply(&set("bo", Some("a-1"))).unwrap();
+        // It is free again once its person is gone.
+        h.apply(&Change::RemovePerson { person: n("bo") }).unwrap();
+        h.apply(&set("ana", Some("a-1"))).unwrap();
+        for bad in ["", "a b", "a\n", &"a".repeat(129)] {
+            assert!(bad.parse::<Account>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn people_and_agents_are_called_what_they_like() {
+        let mut h = home();
+        h.apply(&agent("helper", "ana")).unwrap();
+        let set = |name: &str, display: Option<&str>| Change::SetDisplay {
+            name: n(name),
+            display: display.map(|d| d.parse().unwrap()),
+        };
+        for name in ["ana", "helper"] {
+            h.apply(&set(name, Some("安娜"))).unwrap();
+            assert_eq!(refused(&mut h, set(name, Some("安娜"))), Code::NoChange);
+        }
+        h.apply(&set("ana", None)).unwrap();
+        assert_eq!(h.persons[&n("ana")].display, None);
+        let helper = h.agents[&n("helper")].display.as_ref();
+        assert_eq!(helper.unwrap().as_str(), "安娜");
+        assert_eq!(refused(&mut h, set("di", None)), Code::NotFound);
+        "名".repeat(64).parse::<Display>().unwrap();
+        let long = "名".repeat(65);
+        for bad in ["", " a", "a ", "a\nb", "a\u{202e}b", &long] {
+            assert!(bad.parse::<Display>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_cleared_is_said_to_be() {
+        let read = |json: &str| serde_json::from_str::<Change>(json);
+        assert_eq!(
+            read(r#"{"change":"set_account","person":"bo","account":null}"#).unwrap(),
+            Change::SetAccount {
+                person: n("bo"),
+                account: None
+            }
+        );
+        assert!(read(r#"{"change":"set_account","person":"bo"}"#).is_err());
+        assert!(read(r#"{"change":"set_display","name":"bo"}"#).is_err());
     }
 
     #[test]
