@@ -8,5 +8,7 @@ pub mod fault;
 pub mod follow;
 pub mod household;
 pub mod logs;
+#[cfg(test)]
+mod samples;
 pub mod service;
 pub mod store;

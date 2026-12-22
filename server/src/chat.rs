@@ -108,8 +108,18 @@ pub struct ChatService {
 impl ChatService {
     /// Chat with its logs in `store`, for the people `residents` knows.
     pub fn new(store: Arc<dyn Store>, residents: Residents) -> ChatService {
+        ChatService::with_clock(store, residents, now)
+    }
+
+    /// As [`ChatService::new`], with `clock` for the time in Unix
+    /// milliseconds.
+    pub fn with_clock(
+        store: Arc<dyn Store>,
+        residents: Residents,
+        clock: impl Fn() -> u64 + Send + Sync + 'static,
+    ) -> ChatService {
         ChatService {
-            chat: Chat::new(store, Arc::new(Home(residents.clone())), now),
+            chat: Chat::new(store, Arc::new(Home(residents.clone())), clock),
             residents,
             streams: Streams::default(),
         }

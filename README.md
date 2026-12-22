@@ -144,6 +144,35 @@ learns how much is written in the home, and not where or by whom.
 A fault's message is `<code>: <detail>`, as the household's is;
 `chat/src/fault.rs` lists the codes.
 
+### Writing a client
+
+`samples/chat/` holds what chat is asked and what it answers, byte for byte,
+one CBOR value in a file: `<method>.args.cbor` and `<method>.reply.cbor`, with
+one more word in the name where a method has several.
+`follow.event.<kind>.cbor` is one event and `follow.stream.bin` a stream as it
+comes, frames and all; `faults.cbor` is a refusal of every code; `later.…` is
+what a newer kuri-dot might answer. A test records them from a chat that
+runs, and fails when they are no longer what it says. Compare values and not
+bytes: the order of a map's keys is no promise.
+
+The app on a phone and the kuri-dot at home are not updated on the same day.
+So, from the first tagged release on:
+
+- **What chat answers only grows.** A client may meet a field, a kind of
+  event, a type of block or a fault's code that it does not know. It passes
+  over the field or the event. In place of the block it shows that there is
+  something it cannot show, and it does not edit that message, which would
+  lose the block. The code is a refusal like any other.
+- **What chat is asked is read whole or refused.** A kuri-dot that does not
+  know an argument, or a block in a message, does not leave it out: what was
+  said would not be what was meant. So whatever cannot do without something
+  new is a new method, and a client that is told there is no such method does
+  without it.
+- **Nothing is renamed, taken away or given another meaning.** What has to
+  change like that comes as new methods, `chat2.…`, beside the old ones in
+  the same app and over the same logs, so that a device paired for the app is
+  not paired again. The old ones go in a later release, which says so.
+
 ## Running it
 
 ```
@@ -151,9 +180,10 @@ kuri-dot STATE
 ```
 
 STATE is a folder kuri-dot keeps everything in: the household's log
-(`household.sqlite`), chat's (`chat.sqlite`), its key, and the gateway's address. It pairs with the
-gateway once, from a back-end ticket left in STATE as `gateway.ticket`,
-which it removes; from then on it finds the gateway by the address it kept.
+(`household.sqlite`), chat's (`chat.sqlite`), its key, and the gateway's
+address. It pairs with the gateway once, from a back-end ticket left in STATE
+as `gateway.ticket`, which it removes; from then on it finds the gateway by
+the address it kept.
 
 STATE is open to its own user alone (0700), and set so at every start. If it
 is not there it is made, and so are the folders above it that are missing,
