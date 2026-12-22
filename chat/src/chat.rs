@@ -288,6 +288,45 @@ impl Chat {
         Ok(Removed { conversation })
     }
 
+    /// Everyone who is in a group, for the host to see who should not be.
+    pub async fn in_groups(&self) -> Result<Vec<Dot>, Fault> {
+        self.follow().await?;
+        let folded = self.folded();
+        let in_one = |dot: &&Dot| folded.groups(dot).next().is_some();
+        Ok(folded.of.keys().filter(in_one).cloned().collect())
+    }
+
+    /// Takes `dots` out of every group they are in. The host's to do, once it
+    /// no longer lets them in, and nothing any of them asks for.
+    ///
+    /// Each is written as having left, so a group they kept has another
+    /// keeper. What they said stays, and so do their direct conversations:
+    /// those are the others' as well. Let in again, they are in a group once
+    /// someone adds them, and see it from there on.
+    pub async fn leave(&self, dots: &[Dot]) -> Result<(), Fault> {
+        self.follow().await?;
+        for dot in dots {
+            let groups: Vec<ConversationId> = self.folded().groups(dot).cloned().collect();
+            for id in groups {
+                let left = Fact::Removed {
+                    members: vec![dot.clone()],
+                    gone: Vec::new(),
+                };
+                let entry = self.entry(MessageId::random(), dot, left);
+                self.append(&id, &entry).await?;
+                // It counts for nothing if another took them out first, and
+                // they are out all the same.
+                if self.folded().present(dot, &id).is_ok() {
+                    return Err(Fault::new(
+                        Code::Storage,
+                        format!("{dot} was taken out of {id} and is in it"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Says something.
     pub async fn say(&self, me: &Dot, ask: Say) -> Result<MessageView, Fault> {
         let message = ask.id.clone();
@@ -1209,6 +1248,14 @@ impl Folded {
     fn of(&self, me: &Dot) -> impl Iterator<Item = &ConversationId> {
         let of = self.of.get(me).into_iter().flatten();
         of.filter(|id| !self.broken.contains_key(id))
+    }
+
+    /// The groups among them.
+    fn groups(&self, me: &Dot) -> impl Iterator<Item = &ConversationId> {
+        self.of(me).filter(|id| {
+            let conversation = self.conversations.get(*id);
+            conversation.is_some_and(|c| c.group().is_some())
+        })
     }
 
     /// Whether the conversation has begun. One whose first entry does not

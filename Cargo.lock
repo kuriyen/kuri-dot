@@ -1623,6 +1623,7 @@ dependencies = [
 name = "kuri-dot-chat"
 version = "0.0.0"
 dependencies = [
+ "getrandom 0.4.4",
  "serde",
  "serde_json",
  "sha2 0.10.9",

@@ -345,7 +345,7 @@ pub enum Event {
     },
     /// Nothing, but whoever listens knows that it still would be told.
     Heartbeat {},
-    /// The last, when it ends for a reason: a [`Fault`](crate::Fault), as it
+    /// The last, when it ends for a reason: a [`Fault`], as it
     /// prints.
     End { fault: String },
 }

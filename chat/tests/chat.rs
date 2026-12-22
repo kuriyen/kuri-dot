@@ -1153,6 +1153,71 @@ async fn others_are_taken_out_by_the_keeper_or_once_they_are_gone() {
 }
 
 #[tokio::test]
+async fn whoever_the_host_no_longer_lets_in_is_out_of_every_group() {
+    let home = Home::new();
+    let kept = home.group("bo", &["ana", "cy"]).await;
+    let other = home.chat.group(&dot("ana"), group("h", &["bo"])).await;
+    let other = other.unwrap().id;
+    let without = home.chat.group(&dot("ana"), group("i", &["cy"])).await;
+    let without = without.unwrap();
+    let with = Direct { with: dot("ana") };
+    let direct = home.chat.direct(&dot("bo"), with).await.unwrap().id;
+    for to in [&kept, &other, &direct] {
+        home.say(to, "bo", "hello").await;
+    }
+    let before = now(&home.chat, "bo").await;
+
+    home.chat.leave(&[dot("bo")]).await.unwrap();
+    for id in [&kept, &other] {
+        let get = Get {
+            conversation: id.clone(),
+        };
+        let bo = home.chat.get(&dot("bo"), get).await;
+        assert_eq!(code(bo), Code::NotFound);
+        // What they said is there for those who are.
+        let ana = home.get("ana", id).await;
+        assert!(!ana.members.contains(&dot("bo")));
+        assert_eq!(ana.last.unwrap().by, dot("bo"));
+    }
+    assert_eq!(home.get("ana", &kept).await.keeper, Some(dot("ana")));
+    // A direct conversation is the other's too, and one they were never in
+    // is as it was.
+    assert_eq!(home.get("bo", &direct).await.members.len(), 2);
+    assert_eq!(home.get("ana", &without.id).await, without);
+    let told = home.chat.updates(&dot("bo"), Some(&before)).await.unwrap();
+    let left = |event: &Event| matches!(event, Event::Left { .. });
+    assert_eq!(told.events.iter().filter(|e| left(e)).count(), 2);
+
+    // Again there is nothing to do.
+    let place = home.get("ana", &kept).await.place;
+    home.chat.leave(&[dot("bo")]).await.unwrap();
+    assert_eq!(home.get("ana", &kept).await.place, place);
+
+    // Added again, they see it from there on.
+    let add = Add {
+        conversation: kept.clone(),
+        id: id("again"),
+        members: vec![dot("bo")],
+    };
+    home.chat.add(&dot("ana"), add).await.unwrap();
+    assert_eq!(home.get("bo", &kept).await.last, None);
+}
+
+#[tokio::test]
+async fn a_group_everyone_has_left_has_nobody_in_it() {
+    let home = Home::new();
+    home.group("ana", &["bo"]).await;
+    let with = Direct { with: dot("cy") };
+    home.chat.direct(&dot("ana"), with).await.unwrap();
+    let mut there = home.chat.in_groups().await.unwrap();
+    there.sort();
+    assert_eq!(there, [dot("ana"), dot("bo")]);
+    home.chat.leave(&there).await.unwrap();
+    assert_eq!(home.chat.in_groups().await.unwrap(), []);
+    assert_eq!(home.another().in_groups().await.unwrap(), []);
+}
+
+#[tokio::test]
 async fn a_reaction_is_heard_of_and_counts_as_no_message() {
     let home = Home::new();
     let everyone: Vec<String> = (0..12).map(|n| format!("p{n:02}")).collect();

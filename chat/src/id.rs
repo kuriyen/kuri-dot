@@ -92,6 +92,14 @@ impl Dot {
 }
 
 impl MessageId {
+    /// One for an entry the host writes itself: nobody can have used it, or
+    /// guess it and use it first.
+    pub(crate) fn random() -> MessageId {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).expect("the system gives random bytes");
+        MessageId(hex(&bytes).into())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
