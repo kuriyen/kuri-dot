@@ -11,8 +11,7 @@ publish = false
 [dependencies]
 ciborium = "0.2.2"
 kuri-dot-chat = { path = "../chat" }
-# 0.8.0, by its commit until it is tagged.
-kuri-link = { git = "https://github.com/kuriyen/kuri-link", rev = "39f0d0dba90017c46dd06013ed2bdb57b08af0b1" }
+kuri-link = { git = "https://github.com/kuriyen/kuri-link", tag = "v0.8.0" }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
