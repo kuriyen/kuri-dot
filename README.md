@@ -63,6 +63,10 @@ STATE is a folder kuri-dot keeps everything in: the log
 gateway once, from a back-end ticket left in STATE as `gateway.ticket`,
 which it removes; from then on it finds the gateway by the address it kept.
 
+STATE is open to its own user alone (0700), and set so at every start. If it
+is not there it is made, and so are the folders above it that are missing,
+each 0700 as well.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
