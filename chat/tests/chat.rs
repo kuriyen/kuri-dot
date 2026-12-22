@@ -652,6 +652,70 @@ async fn a_write_whose_answer_was_lost_is_written_once() {
     assert_eq!(names(&page.messages), ["m"]);
 }
 
+/// A store in which a log is folded past its first 500 rows only while the
+/// gate is open. The words of one message are always there.
+struct Gated {
+    inner: Memory,
+    gate: tokio::sync::watch::Sender<bool>,
+}
+
+impl Store for Gated {
+    fn append<'a>(&'a self, log: &'a str, id: &'a str, body: &'a str) -> Answer<'a, u64> {
+        self.inner.append(log, id, body)
+    }
+
+    fn read<'a>(&'a self, log: &'a str, after: u64, limit: usize) -> Answer<'a, Vec<Row>> {
+        Box::pin(async move {
+            if after >= 500 && limit > 1 {
+                let mut gate = self.gate.subscribe();
+                gate.wait_for(|open| *open).await.unwrap();
+            }
+            self.inner.read(log, after, limit).await
+        })
+    }
+
+    fn changes(&self, after: u64, limit: usize) -> Answer<'_, Vec<Change>> {
+        self.inner.changes(after, limit)
+    }
+
+    fn changed(&self, after: u64) -> Answer<'_, ()> {
+        self.inner.changed(after)
+    }
+}
+
+#[tokio::test]
+async fn what_is_folded_in_part_is_not_told_of_yet() {
+    let store = Arc::new(Gated {
+        inner: Memory::default(),
+        gate: tokio::sync::watch::Sender::new(true),
+    });
+    let home = Home::over(store.clone());
+    let g = home.group("ana", &["bo"]).await;
+    let start = home.chat.updates(&dot("bo"), None).await.unwrap().after;
+    home.say(&g, "ana", "m").await;
+    let other = home.another();
+    for n in 0..600 {
+        let name = format!("m{n}");
+        other.say(&dot("ana"), say(&g, &name, "x")).await.unwrap();
+    }
+    store.gate.send_replace(false);
+    let chat = Arc::new(home.chat);
+    let folding = tokio::spawn({
+        let chat = chat.clone();
+        async move { chat.list(&dot("bo"), List::default()).await }
+    });
+    // It has folded what it could and waits at the gate.
+    while store.gate.receiver_count() == 0 {
+        tokio::task::yield_now().await;
+    }
+    let (told, at) = updates(&chat, "bo", &start).await;
+    assert!(told.is_empty(), "{told:?}");
+    store.gate.send_replace(true);
+    folding.await.unwrap().unwrap();
+    let (told, _) = updates(&chat, "bo", &at).await;
+    assert_eq!(told[0].place.0, "602");
+}
+
 fn views(events: Vec<Event>) -> Vec<ConversationView> {
     let view = |event| match event {
         Event::Conversation { conversation, .. } => *conversation,

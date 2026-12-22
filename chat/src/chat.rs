@@ -644,7 +644,9 @@ impl Chat {
             let mut changed: Vec<(u64, &ConversationId, bool)> = of
                 .map(|id| (folded.changed(me, id), id, true))
                 .chain(left.map(|(id, change)| (*change, id, false)))
-                .filter(|(change, id, _)| !after.has(*change, id))
+                // A log that is long is folded in steps: what is not folded
+                // to its end yet is told of when it is.
+                .filter(|(change, id, _)| *change <= folded.change && !after.has(*change, id))
                 .collect();
             changed.sort_unstable();
             changed.truncate(MAX_PAGE + 1);
@@ -727,7 +729,9 @@ impl Chat {
             Next::Write => {}
         }
         match &entry.fact {
-            Fact::Said { blocks, .. } | Fact::Edited { blocks, .. } => {
+            Fact::Said { blocks, .. } | Fact::Edited { blocks, .. }
+                if !blocks::files(blocks).is_empty() =>
+            {
                 let _with_files = self.saying.read().await;
                 self.have(id, blocks).await?;
                 self.append(id, entry).await?;
