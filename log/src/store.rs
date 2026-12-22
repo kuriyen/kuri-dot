@@ -1,6 +1,5 @@
-//! Where the logs are kept. Chat asks three things of its host's storage and
-//! no more, so that a log engine, an embedded database and a server's can
-//! each do it.
+//! Where the logs are kept. Little is asked of a host's storage, so that a
+//! log engine, an embedded database and a server's can each do it.
 
 use std::collections::BTreeMap;
 use std::future::Future;

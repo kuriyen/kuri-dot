@@ -26,7 +26,6 @@ pub mod entry;
 pub mod fault;
 pub mod files;
 pub mod id;
-pub mod store;
 
 pub use blocks::Block;
 pub use chat::{Chat, Directory};
@@ -35,4 +34,4 @@ pub use entry::{Entry, Fact};
 pub use fault::{Code, Fault};
 pub use files::Files;
 pub use id::{ConversationId, Dot, FileId, MessageId};
-pub use store::{Store, StoreError};
+pub use kuri_dot_log::store::{self, Store, StoreError};

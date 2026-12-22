@@ -1,0 +1,15 @@
+[package]
+name = "kuri-dot-log"
+version = "0.0.0"
+description = "The numbered logs that chat and calendars are kept in, and the names in them."
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+getrandom = "0.4.4"
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.21"
+tokio = { version = "1.55.0", features = ["sync"] }

@@ -2,30 +2,17 @@
 
 use std::fmt;
 use std::str::FromStr;
-use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::fault::{Code, Fault};
 
-/// A dot, by the id its host gave it. Opaque: chat compares it and never
-/// reads anything out of it. 1 to 128 bytes, with no control characters.
-///
-/// The host must never give one dot's id to another: a conversation says who
-/// wrote what by it, long after the dot is gone.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Dot(Arc<str>);
+pub use kuri_dot_log::{BadId, Dot};
 
-/// What a writer named its message, or any other entry it wrote: 1 to 64
-/// bytes of `A-Z`, `a-z`, `0-9`, `-` and `_`.
-///
-/// The writer picks it before it sends, at random and long enough never to
-/// meet another (a UUID does), and sends the same one when it tries again:
-/// that is how a retry is written once. Replies, edits and recalls name a
-/// message by it and never by its number, which is only one log's.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct MessageId(Arc<str>);
+/// What a writer named its message, or any other entry it wrote. Replies,
+/// edits and recalls name a message by it.
+pub type MessageId = kuri_dot_log::Id;
 
 /// A conversation. Worked out, never picked: see [`ConversationId::direct`]
 /// and [`ConversationId::group`].
@@ -50,14 +37,20 @@ impl ConversationId {
     /// secret: only its two dots are ever told that it exists.
     pub fn direct(a: &Dot, b: &Dot) -> ConversationId {
         let (first, second) = if a <= b { (a, b) } else { (b, a) };
-        ConversationId(format!("{DIRECT}{}", digest([&first.0, &second.0])))
+        ConversationId(format!(
+            "{DIRECT}{}",
+            digest([first.as_str(), second.as_str()])
+        ))
     }
 
     /// The group `by` made in the request it named `request`. The same
     /// request sent again is the same group, and no one else's request can
     /// come to the same id.
     pub fn group(by: &Dot, request: &MessageId) -> ConversationId {
-        ConversationId(format!("{GROUP}{}", digest([&by.0, &request.0])))
+        ConversationId(format!(
+            "{GROUP}{}",
+            digest([by.as_str(), request.as_str()])
+        ))
     }
 
     pub fn as_str(&self) -> &str {
@@ -85,26 +78,6 @@ fn is_hex(s: &str, length: usize) -> bool {
     s.len() == length && s.bytes().all(digit)
 }
 
-impl Dot {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl MessageId {
-    /// One for an entry the host writes itself: nobody can have used it, or
-    /// guess it and use it first.
-    pub(crate) fn random() -> MessageId {
-        let mut bytes = [0; 16];
-        getrandom::fill(&mut bytes).expect("the system gives random bytes");
-        MessageId(hex(&bytes).into())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
 impl FileId {
     /// The file whose bytes went through `hash`, all of them.
     pub fn of(hash: Sha256) -> FileId {
@@ -113,37 +86,6 @@ impl FileId {
 
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-}
-
-impl FromStr for Dot {
-    type Err = Fault;
-
-    fn from_str(s: &str) -> Result<Dot, Fault> {
-        if s.is_empty() || s.len() > 128 || s.chars().any(char::is_control) {
-            return Err(Fault::new(
-                Code::BadId,
-                format!("{s:?} is not a dot: 1 to 128 bytes, no control characters"),
-            ));
-        }
-        Ok(Dot(s.into()))
-    }
-}
-
-impl FromStr for MessageId {
-    type Err = Fault;
-
-    fn from_str(s: &str) -> Result<MessageId, Fault> {
-        let fits = (1..=64).contains(&s.len())
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        if !fits {
-            return Err(Fault::new(
-                Code::BadId,
-                format!("{s:?} is not a message's id: 1 to 64 bytes of A-Z, a-z, 0-9, - and _"),
-            ));
-        }
-        Ok(MessageId(s.into()))
     }
 }
 
@@ -202,7 +144,7 @@ macro_rules! text {
     )*};
 }
 
-text!(Dot, MessageId, ConversationId, FileId);
+text!(ConversationId, FileId);
 
 #[cfg(test)]
 mod tests {
@@ -247,12 +189,6 @@ mod tests {
 
     #[test]
     fn ids_that_break_their_rule_are_refused() {
-        for bad in ["", "a b", "é", &"x".repeat(65)] {
-            assert_eq!(bad.parse::<MessageId>().unwrap_err().code, Code::BadId);
-        }
-        for bad in ["", "a\nb", &"x".repeat(129)] {
-            assert_eq!(bad.parse::<Dot>().unwrap_err().code, Code::BadId);
-        }
         for bad in [
             "",
             "direct_",
@@ -261,7 +197,10 @@ mod tests {
         ] {
             assert_eq!(bad.parse::<ConversationId>().unwrap_err().code, Code::BadId);
         }
-        // A dot is its host's to name, in any script.
-        dot("山田");
+        // One of any kind is the same fault, and reads as it.
+        let bad = "a b".parse::<MessageId>().unwrap_err();
+        let fault = Fault::from(bad.clone());
+        assert_eq!(fault.code, Code::BadId);
+        assert_eq!(fault.to_string(), bad.to_string());
     }
 }

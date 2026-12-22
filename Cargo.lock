@@ -1674,10 +1674,20 @@ dependencies = [
 name = "kuri-dot-chat"
 version = "0.0.0"
 dependencies = [
- "getrandom 0.4.4",
+ "kuri-dot-log",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "kuri-dot-log"
+version = "0.0.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "serde",
  "thiserror 2.0.21",
  "tokio",
 ]
