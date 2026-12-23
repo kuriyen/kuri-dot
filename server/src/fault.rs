@@ -34,9 +34,8 @@ pub enum Code {
     /// An owner is an adult: a minor cannot be made one, nor one made a
     /// minor.
     MinorOwner,
-    /// An agent is an adult's: a minor cannot be given one, nor whoever has
-    /// one be made a minor. Nor has a minor a helper before they may reach
-    /// agents.
+    /// An agent is an adult's, and so is a helper: a minor cannot be given
+    /// one, nor whoever has an agent be made a minor.
     MinorAgent,
     /// A write named a number that is no longer the newest; the detail
     /// names the newest.

@@ -32,14 +32,13 @@ household reads the same to whoever folds it:
 - Every change says every claim: a person is added with `minor` and
   `owner` both, never a default.
 - An agent is one adult's, and shares the names with the people: a name
-  given to either is never given again. It goes with its person. A minor may
-  not reach agents until an owner says so.
+  given to either is never given again. It goes with its person. A minor
+  has no agent and no helper, and no change gives them one.
 - A program that acts for someone is paired from a ticket with the role
   `agent` and a name: as an agent of theirs, or, under a name the household
   never gave, as a helper. A helper is no one here and has no place in chat,
   and each person may have one of the same name. No one is given a name while
-  it is a helper's, so none becomes an agent without being paired again. A
-  minor has helpers only while they may reach agents.
+  it is a helper's, so none becomes an agent without being paired again.
 - What someone is called (`display`) may change, and two may be called the
   same. An account outside the home is at most one person's.
 - An owner is an adult. Once there is anyone, there is an owner: the first
@@ -48,9 +47,10 @@ household reads the same to whoever folds it:
   role, and the ticket pairs one device.
 - Removing a person takes their agents, their devices, their tickets and
   what they were given; their name stays used. Removing an agent takes what
-  is paired as it, and taking a minor's leave to reach agents back takes
-  their helpers: a device may be gone from `household.state` without a change
-  that names it.
+  is paired as it, and saying that someone is a minor takes their helpers: a
+  device may be gone from `household.state` without a change that names it.
+- `set_agents`, which once let a minor reach agents, is refused. A log that
+  has one still reads, and it changes nothing there.
 
 Only the home's setup service reads and writes it: a request whose claims
 are the service `setup`'s and name no person. Every device, a person's
@@ -88,10 +88,10 @@ the log.
 - Anyone leaves a group. Its keeper takes others out: whoever made it, or
   once they have left, whoever has been in it the longest. Someone removed
   from the household is taken out by anyone in the group.
-- A minor is in no conversation with an agent until an owner says that they
-  may reach agents. If that is taken back, neither says anything more in a
-  conversation that has both, until one of the two is out of it. The others
-  in a group go on, and what was said is still there to read.
+- A minor is in no conversation with an agent. Where one has both even so,
+  as when someone in it is said to be a minor afterwards, neither says
+  anything more there until one of the two is out of it. The others in a
+  group go on, and what was said is still there to read.
 - Replies make a tree, and a tree is one thread, named by its first message.
 - A message is edited, up to 20 times, or recalled by whoever wrote it. The
   log keeps what it said before; no answer shows it.

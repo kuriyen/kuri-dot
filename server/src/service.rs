@@ -209,6 +209,14 @@ impl Dot {
                 format!("the newest number is {newest}, not {}", args.after),
             ));
         }
+        if let Change::SetAgents { person, .. } = &args.change {
+            return Err(Fault::new(
+                Code::MinorAgent,
+                format!(
+                    "whether {person} reaches agents is not to be said: an adult does, a minor does not"
+                ),
+            ));
+        }
         let mut next = household.clone();
         next.apply(&args.change)?;
         let number = *newest + 1;
@@ -574,6 +582,33 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(e, AppError::BadArgs(_)), "{e:?}");
+    }
+
+    /// It is refused from now on, and a log that has it reads as if it said
+    /// nothing.
+    #[test]
+    fn whether_a_minor_reaches_agents_is_not_said() {
+        let set = |person: &str| Change::SetAgents {
+            person: person.parse().unwrap(),
+            allowed: true,
+        };
+        let mut log = Sqlite::in_memory();
+        for (number, change) in (1..).zip([add("ana", true), add("bo", false), set("bo")]) {
+            let at = 42;
+            log.append(&Entry { number, at, change }).unwrap();
+        }
+        let dot = Dot::new(Box::new(log)).unwrap();
+        for person in ["ana", "bo"] {
+            assert_eq!(write(&dot, 3, set(person)), Err(Code::MinorAgent));
+        }
+        let State { number, household } = dot.state(&setup_caller()).unwrap();
+        assert_eq!((number, household.persons.len()), (3, 2));
+        let agent = Change::AddAgent {
+            agent: "helper".parse().unwrap(),
+            acts_for: "bo".parse().unwrap(),
+        };
+        assert_eq!(write(&dot, 3, agent), Err(Code::MinorAgent));
+        assert_eq!(write(&dot, 3, add("cy", false)), Ok(4));
     }
 
     #[test]

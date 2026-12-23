@@ -23,9 +23,9 @@
 //! service, as in a home set up by hand, everyone has it.
 //!
 //! **Whom.** Everyone in the household may reach everyone in it, its agents
-//! included, but for minors: they reach agents once an owner has said that
-//! they may. [`PEOPLE`] says who that is, and is answered here; it is the
-//! household's to know, not chat's.
+//! included, but for minors: they reach no agent, and no agent reaches them.
+//! [`PEOPLE`] says who that is, and is answered here; it is the household's
+//! to know, not chat's.
 //!
 //! Each other method takes and answers with the type of its name in
 //! [`kuri_dot_chat::api`].
@@ -411,7 +411,7 @@ impl Directory for Home {
 /// What a dot is in the household.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    Person { reaches_agents: bool },
+    Person { minor: bool },
     Agent,
 }
 
@@ -420,9 +420,8 @@ enum Kind {
 fn kind(household: &Household, dot: &Dot) -> Option<Kind> {
     let name: Name = dot.as_str().parse().ok()?;
     if let Some(member) = household.persons.get(&name) {
-        return has_chat(household, &name).then_some(Kind::Person {
-            reaches_agents: member.reaches_agents,
-        });
+        let minor = member.minor;
+        return has_chat(household, &name).then_some(Kind::Person { minor });
     }
     let agent = household.agents.get(&name)?;
     has_chat(household, &agent.acts_for).then_some(Kind::Agent)
@@ -439,17 +438,7 @@ fn has_chat(household: &Household, person: &Name) -> bool {
 fn kept_apart(a: Kind, b: Kind) -> bool {
     matches!(
         (a, b),
-        (
-            Kind::Agent,
-            Kind::Person {
-                reaches_agents: false
-            }
-        ) | (
-            Kind::Person {
-                reaches_agents: false
-            },
-            Kind::Agent
-        )
+        (Kind::Agent, Kind::Person { minor: true }) | (Kind::Person { minor: true }, Kind::Agent)
     )
 }
 
@@ -488,7 +477,7 @@ fn people(household: &Household, me: &Dot) -> Result<People, Fault> {
     for (name, member) in &household.persons {
         let person = one(name, &member.display)?;
         let theirs = Kind::Person {
-            reaches_agents: member.reaches_agents,
+            minor: member.minor,
         };
         if person.dot == *me {
             asker = Some(person);
@@ -1049,7 +1038,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_minor_reaches_agents_once_an_owner_says_so() {
+    async fn a_minor_and_an_agent_do_not_reach_each_other() {
         let home = Home::new();
         let name = |s: &str| s.parse::<Name>().unwrap();
         home.change(Change::AddAgent {
@@ -1090,7 +1079,8 @@ mod tests {
         (seen.me, seen.people, seen.agents) = (bo, vec![ana], vec![]);
         assert_eq!(people("bo").await, seen);
 
-        // An adult reaches it; a minor does not, nor in a group of others'.
+        // An adult reaches it; a minor does not, nor in a group of others',
+        // and no change to the household says otherwise.
         let direct = async |who: &str| home.ask(device(who, "app"), DIRECT, &with("helper")).await;
         direct("ana").await.unwrap();
         assert_eq!(code(direct("bo").await), Code::Unreachable);
@@ -1103,11 +1093,13 @@ mod tests {
         let both = home.ask(device("ana", "app"), GROUP, &group("g1")).await;
         assert_eq!(code(both), Code::Unreachable);
 
-        let allow = |allowed| Change::SetAgents {
+        // Grown up he does, and what was begun then ends if he is said to be
+        // a minor again.
+        let minor = |minor| Change::SetMinor {
             person: name("bo"),
-            allowed,
+            minor,
         };
-        home.change(allow(true));
+        home.change(minor(false));
         seen.agents = vec![helper];
         assert_eq!(people("bo").await, seen);
         let group = home.ask(device("ana", "app"), GROUP, &group("g2")).await;
@@ -1129,7 +1121,7 @@ mod tests {
         home.ask(device("bo", "app"), SAY, &group("m1"))
             .await
             .unwrap();
-        home.change(allow(false));
+        home.change(minor(true));
         for say in [say("m2"), group("m2")] {
             let more = home.ask(device("bo", "app"), SAY, &say).await;
             assert_eq!(code(more), Code::Unreachable);
@@ -1175,7 +1167,7 @@ mod tests {
         let none = Value::Map(vec![]);
         let asked = home.chat.clone().call(helper(), PEOPLE.into(), none).await;
         let seen: People = from_value(asked.unwrap()).unwrap();
-        // Not bo, whom nobody has let near agents.
+        // Not bo, who is a minor.
         let people: Vec<Dot> = seen.people.into_iter().map(|p| p.dot).collect();
         let agents: Vec<Dot> = seen.agents.into_iter().map(|a| a.dot).collect();
         assert_eq!(seen.me.dot, dot("helper"));

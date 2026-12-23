@@ -20,12 +20,13 @@
 //! - A device is paired from a ticket written here first, for one person and
 //!   one role, and the ticket pairs only that one device.
 //! - An agent is one person's, an adult's, and is no person: nothing is
-//!   given to it. A minor may not reach agents until an owner says so.
+//!   given to it. A minor has none, reaches none and is reached by none, and
+//!   no change says otherwise.
 //! - A program that acts for someone is paired as an agent: as one of theirs
 //!   above, or as a helper, which is no one here. A helper's name says which
 //!   of its person's it is and no more, so each person may have one of the
 //!   same name. Neither becomes the other without being paired again. A minor
-//!   has helpers only while they may reach agents.
+//!   has no helper either.
 //! - A person has at most one account outside the home, and an account is at
 //!   most one person's.
 //! - Removing a person takes their agents, their devices, their tickets and
@@ -270,8 +271,8 @@ pub enum Change {
     /// An agent is removed, with what is paired as it and its tickets not
     /// yet used. Its name stays used.
     RemoveAgent { agent: Name },
-    /// A minor may reach agents, or may not, as before anyone said so: their
-    /// helpers are unpaired then.
+    /// Written no more. It said that a minor may reach agents, or may not: a
+    /// log from then still reads, and this changes nothing in it.
     SetAgents { person: Name, allowed: bool },
     /// The gateway issued a ticket that pairs one device for this person and
     /// role, good until `expires` (Unix seconds). Whether it is redeemed in
@@ -320,9 +321,6 @@ pub struct Member {
     pub services: BTreeSet<Name>,
     pub display: Option<Display>,
     pub account: Option<Account>,
-    /// Whether they may reach agents: an adult may, a minor once an owner
-    /// has said so.
-    pub reaches_agents: bool,
 }
 
 /// An agent in the household.
@@ -397,7 +395,6 @@ impl Household {
                         services: BTreeSet::new(),
                         display: None,
                         account: None,
-                        reaches_agents: !minor,
                     },
                 );
             }
@@ -425,9 +422,7 @@ impl Household {
                 if *minor && self.agents.values().any(|a| &a.acts_for == person) {
                     return Err(minor_agent(person));
                 }
-                let member = self.member(person);
-                member.minor = *minor;
-                member.reaches_agents = !minor;
+                self.member(person).minor = *minor;
                 if *minor {
                     self.unpair_agents(|whose, _| whose == person);
                 }
@@ -492,22 +487,7 @@ impl Household {
                 // No helper has the name of an agent there is.
                 self.unpair_agents(|_, name| name == agent);
             }
-            Change::SetAgents { person, allowed } => {
-                let member = self.person(person)?;
-                if !member.minor {
-                    return Err(no_change(person, "an adult, who may reach agents"));
-                }
-                if member.reaches_agents == *allowed {
-                    return Err(no_change(
-                        person,
-                        if *allowed { "allowed" } else { "not allowed" },
-                    ));
-                }
-                self.member(person).reaches_agents = *allowed;
-                if !allowed {
-                    self.unpair_agents(|whose, _| whose == person);
-                }
-            }
+            Change::SetAgents { .. } => {}
             Change::IssueTicket {
                 ticket,
                 person,
@@ -650,11 +630,8 @@ impl Household {
     /// Whether something may be paired as `agent`, acting for `person`: an
     /// agent of theirs, or a helper.
     fn acts_for(&self, agent: &Name, person: &Name) -> Result<(), Fault> {
-        if !self.person(person)?.reaches_agents {
-            return Err(Fault::new(
-                Code::MinorAgent,
-                format!("{person} is a minor who may not reach agents: none acts for them"),
-            ));
+        if self.person(person)?.minor {
+            return Err(minor_agent(person));
         }
         match self.agents.get(agent) {
             Some(theirs) if theirs.acts_for == *person => Ok(()),
@@ -733,7 +710,7 @@ fn nobody(name: &Name) -> Fault {
 fn minor_agent(person: &Name) -> Fault {
     Fault::new(
         Code::MinorAgent,
-        format!("{person} cannot be a minor and have agents: an agent is an adult's"),
+        format!("{person} cannot be a minor and have an agent or a helper: those are an adult's"),
     )
 }
 
@@ -1108,28 +1085,17 @@ mod tests {
         assert_eq!(refused(&mut h, agent("other", "cy")), Code::NameUsed);
     }
 
+    /// What a log from before says of a minor and agents still reads, and
+    /// lets no agent near them.
     #[test]
-    fn a_minor_reaches_agents_once_allowed_and_not_after_growing_down() {
+    fn a_minors_leave_to_reach_agents_is_no_more() {
         let mut h = home();
-        let allow = |person: &str, allowed| Change::SetAgents {
-            person: n(person),
-            allowed,
-        };
-        let minor = |minor| Change::SetMinor {
-            person: n("bo"),
-            minor,
-        };
-        let may = |h: &Household, person: &str| h.persons[&n(person)].reaches_agents;
-        assert!(may(&h, "ana") && !may(&h, "bo"));
-        assert_eq!(refused(&mut h, allow("ana", false)), Code::NoChange);
-        assert_eq!(refused(&mut h, allow("bo", false)), Code::NoChange);
-        h.apply(&allow("bo", true)).unwrap();
-        assert!(may(&h, "bo"));
-        h.apply(&allow("bo", false)).unwrap();
-        h.apply(&minor(false)).unwrap();
-        assert!(may(&h, "bo"));
-        h.apply(&minor(true)).unwrap();
-        assert!(!may(&h, "bo"));
+        for allowed in [true, false, true] {
+            let json = format!(r#"{{"change":"set_agents","person":"bo","allowed":{allowed}}}"#);
+            h.apply(&serde_json::from_str(&json).unwrap()).unwrap();
+            assert_eq!(h, home());
+        }
+        assert_eq!(refused(&mut h, agent("helper", "bo")), Code::MinorAgent);
     }
 
     #[test]
@@ -1258,33 +1224,24 @@ mod tests {
     }
 
     #[test]
-    fn a_minor_has_helpers_while_they_may_reach_agents() {
+    fn a_minor_has_no_helper() {
         let mut h = home();
-        let ask = as_agent("T1", "bo", Some("tinker"), Role::Agent);
-        assert_eq!(refused(&mut h, ask), Code::MinorAgent);
-        let allow = |allowed: bool| Change::SetAgents {
-            person: n("bo"),
-            allowed,
-        };
+        let as_tinker = |id: &str| as_agent(id, "bo", Some("tinker"), Role::Agent);
         let minor = |minor: bool| Change::SetMinor {
             person: n("bo"),
             minor,
         };
-        for (yes, no) in [(allow(true), allow(false)), (minor(false), minor(true))] {
-            h.apply(&yes).unwrap();
-            paired(&mut h, 1, "bo", "tinker");
-            paired(&mut h, 2, "ana", "tinker");
-            ticket(&mut h, "T3", "bo", Role::App);
-            h.apply(&as_agent("T4", "bo", Some("tinker"), Role::Agent))
-                .unwrap();
-            h.apply(&no).unwrap();
-            assert_eq!(h.devices.keys().collect::<Vec<_>>(), [&device(2)]);
-            assert_eq!(h.tickets.keys().collect::<Vec<_>>(), [&t("T3")]);
-            h.apply(&Change::RemoveDevice { device: device(2) })
-                .unwrap();
-            h.apply(&Change::WithdrawTicket { ticket: t("T3") })
-                .unwrap();
-        }
+        assert_eq!(refused(&mut h, as_tinker("T1")), Code::MinorAgent);
+        // Grown up they have one, which goes if they were said so in error.
+        h.apply(&minor(false)).unwrap();
+        paired(&mut h, 1, "bo", "tinker");
+        paired(&mut h, 2, "ana", "tinker");
+        ticket(&mut h, "T3", "bo", Role::App);
+        h.apply(&as_tinker("T4")).unwrap();
+        h.apply(&minor(true)).unwrap();
+        assert_eq!(h.devices.keys().collect::<Vec<_>>(), [&device(2)]);
+        assert_eq!(h.tickets.keys().collect::<Vec<_>>(), [&t("T3")]);
+        assert_eq!(refused(&mut h, as_tinker("T5")), Code::MinorAgent);
     }
 
     #[test]
