@@ -450,6 +450,26 @@ fn an_edit_a_recall_overtook_is_left_out_by_everyone() {
 }
 
 #[test]
+fn a_name_is_one_entrys() {
+    let mut log = Log::group("ana", &["bo"]);
+    log.say("m1", "ana");
+    log.append("x", "bo", reacted("m1", "👍", true)).unwrap();
+    // Not a message's after it was a reaction's, nor the other way round.
+    assert_eq!(
+        log.refused("x", "ana", said(text("hi"), None)),
+        Code::Conflict
+    );
+    assert_eq!(
+        log.refused("m1", "bo", reacted("m1", "👍", false)),
+        Code::Conflict
+    );
+    assert_eq!(log.refused("m1", "ana", recalled("m1")), Code::Conflict);
+    assert_eq!(log.all("bo"), ["m1"]);
+    assert_eq!(log.folded.written(&id("x")).unwrap().number, 3);
+    assert_eq!(log.folded.written(&id("x")).unwrap().refused, None);
+}
+
+#[test]
 fn a_mention_is_of_someone_there() {
     let mut log = Log::group("ana", &["bo"]);
     assert_eq!(

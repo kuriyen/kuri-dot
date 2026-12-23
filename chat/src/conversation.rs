@@ -235,6 +235,14 @@ impl Conversation {
     /// is written, so that hardly any is ever refused in the log.
     pub fn check(&self, entry: &Entry) -> Result<(), Fault> {
         let since = self.since(&entry.by)?;
+        // A log has one entry of a name, whatever it says: a message is found
+        // by its own.
+        if self.written.contains_key(&entry.id) {
+            return Err(Fault::new(
+                Code::Conflict,
+                format!("{} was used already", entry.id),
+            ));
+        }
         match &entry.fact {
             Fact::Direct { .. } | Fact::Group { .. } => Err(Fault::new(
                 Code::Conflict,
@@ -272,12 +280,6 @@ impl Conversation {
                 Ok(())
             }
             Fact::Said { blocks, reply_to } => {
-                if self.named(&entry.id).is_some() {
-                    return Err(Fault::new(
-                        Code::Conflict,
-                        format!("{} is a message already", entry.id),
-                    ));
-                }
                 if let Some(to) = reply_to {
                     self.seen(since, to)?;
                 }
@@ -320,7 +322,7 @@ impl Conversation {
         debug_assert!(number > self.newest);
         self.newest = number;
         let checked = self.check(entry);
-        // A log has one entry of a name. Were there two, it is the first's.
+        // A second of the name was refused: the name is the first's.
         self.written.entry(entry.id.clone()).or_insert(number);
         if let Err(fault) = &checked {
             self.refused.insert(number, fault.clone());
