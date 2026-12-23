@@ -119,12 +119,14 @@ pub struct OneAgent {
 /// household has no longer; what they follow is closed. What they said stays,
 /// and their direct conversations: those are the others' as well.
 ///
-/// Asked again for the same change, or an earlier one, it does nothing: it
-/// may arrive late, when they were given chat back.
+/// What they may now is the household's to say, and not the number's: it does
+/// nothing if they have chat, so it may arrive late, when they were given it
+/// back, and be asked as often as whoever asks likes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Forget {
     pub person: Name,
+    /// Says which change it is asked for, and decides nothing.
     pub number: u64,
 }
 
@@ -134,19 +136,12 @@ pub struct Forget {
 #[serde(deny_unknown_fields)]
 struct Nothing {}
 
-/// The log of the changes that `person` was forgotten for, each entry named
-/// by its number. It is among chat's own and is none of chat's.
-fn forgotten(person: &Name) -> String {
-    format!("forgotten/{person}")
-}
-
 /// What opening a stream comes to.
 type Opened = Result<OpenHandler, AppError>;
 
 /// Chat, served to the home.
 pub struct ChatService {
     chat: Arc<Chat>,
-    store: Arc<dyn Store>,
     files: Folder,
     residents: Residents,
     streams: Streams,
@@ -176,13 +171,7 @@ impl ChatService {
     ) -> ChatService {
         let home = Arc::new(Home(residents.clone()));
         ChatService {
-            chat: Arc::new(Chat::new(
-                store.clone(),
-                Arc::new(files.clone()),
-                home,
-                clock,
-            )),
-            store,
+            chat: Arc::new(Chat::new(store, Arc::new(files.clone()), home, clock)),
             files,
             residents,
             streams: Streams::default(),
@@ -287,23 +276,15 @@ impl ChatService {
 
     async fn forget(&self, ask: Forget) -> Result<Nothing, Fault> {
         let storage = |e: StoreError| Fault::new(Code::Storage, e.to_string());
-        let Forget { person, number } = ask;
-        let log = forgotten(&person);
-        let mut after = 0;
-        loop {
-            let rows = self.store.read(&log, after, 100).await.map_err(storage)?;
-            let Some(last) = rows.last() else { break };
-            after = last.number;
-            let done = |id: &str| id.parse().is_ok_and(|done: u64| done >= number);
-            if rows.iter().any(|row| done(&row.id)) {
-                return Ok(Nothing {});
-            }
-        }
+        let Forget { person, number: _ } = ask;
         // Someone removed took their agents with them, and the household no
         // longer says whose those were: whoever it has no longer goes. Not
         // whoever has no chat, who may be about to be given it.
         let there = self.chat.in_groups().await?;
         let theirs = move |h: &Household| {
+            if h.persons.contains_key(&person) && has_chat(h, &person) {
+                return Vec::new();
+            }
             let leaves = |dot: &Dot| match dot.as_str().parse::<Name>() {
                 Ok(name) if name == person => true,
                 Ok(name) => match h.agents.get(&name) {
@@ -315,11 +296,11 @@ impl ChatService {
             there.into_iter().filter(leaves).collect::<Vec<Dot>>()
         };
         let leaving = household(&self.residents, theirs).await.map_err(storage)?;
-        self.chat.leave(&leaving).await?;
+        if !leaving.is_empty() {
+            self.chat.leave(&leaving).await?;
+        }
         self.streams.wake();
-        // Last, so that one that failed halfway is done again.
-        let written = self.store.append(&log, &number.to_string(), "{}").await;
-        written.map(|_| Nothing {}).map_err(storage)
+        Ok(Nothing {})
     }
 
     async fn people(&self, me: &Dot) -> Result<People, Fault> {
@@ -1367,7 +1348,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn setup_has_someone_forgotten_once_for_each_change() {
+    async fn setup_has_someone_forgotten_if_they_have_no_chat() {
         let home = Home::new();
         for person in ["cy", "di"] {
             home.adult(person);
@@ -1385,15 +1366,17 @@ mod tests {
         home.forget("cy", 7).await.unwrap();
         assert_eq!(home.members(&group).await, ["ana", "di"]);
 
-        // Given it back and added, they stay when the same is asked late,
-        // or something earlier.
+        // Given it back and added, they stay whenever it is asked: again, or
+        // for the first time and late, for a change before that.
         home.grant("cy");
         home.add(&group, "a1", "cy").await;
-        for number in [7, 3] {
+        for number in [7, 8] {
             home.forget("cy", number).await.unwrap();
         }
         assert_eq!(home.members(&group).await, ["ana", "cy", "di"]);
-        home.forget("cy", 9).await.unwrap();
+        // It is taken again, and whichever change is named they go.
+        home.revoke("cy");
+        home.forget("cy", 7).await.unwrap();
         assert_eq!(home.members(&group).await, ["ana", "di"]);
     }
 
@@ -1418,6 +1401,9 @@ mod tests {
     #[tokio::test]
     async fn only_setup_has_someone_forgotten() {
         let home = Home::new();
+        let group = home.group(&["bo"]).await;
+        // Chat is ana's alone from here on.
+        home.runs("chat");
         let forget = Forget {
             person: "bo".parse().unwrap(),
             number: 1,
@@ -1439,8 +1425,7 @@ mod tests {
             let answer = home.ask(refused.clone(), FORGET, &forget).await;
             assert!(answer.is_err(), "{refused:?}");
         }
-        // Nothing was done, or written as done.
-        let group = home.group(&["bo"]).await;
+        assert_eq!(home.members(&group).await, ["ana", "bo"]);
         home.forget("bo", 1).await.unwrap();
         assert_eq!(home.members(&group).await, ["ana"]);
     }

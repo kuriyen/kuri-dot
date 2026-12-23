@@ -138,8 +138,9 @@ and none of its person's.
 takes the person and their agents out of every group, and with them whoever
 the household has no longer, and ends what they follow. What they said stays,
 and so do their direct conversations: those are the others' as well. Given
-chat back, they are in a group again once someone adds them. Asked again for
-the same change or an earlier one, it does nothing.
+chat back, they are in a group again once someone adds them. Who has chat now
+is what counts: for someone who has, as when it comes late, it does nothing,
+and asking it twice is as asking once.
 
 ### Files
 
