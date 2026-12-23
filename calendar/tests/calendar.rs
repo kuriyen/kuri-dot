@@ -688,3 +688,49 @@ fn newer_rules_of_a_zone_change_the_instants_and_not_the_log() {
     assert_eq!(starts, ["2027-06-01T00:00:00Z", "2027-06-02T09:00:00Z"]);
     assert!(times.iter().all(|t| t.span.guess));
 }
+
+#[test]
+fn what_is_over_by_the_day_is_not_handed_over() {
+    let until = |until: Until| {
+        let mut event = daily("e", &["bo"]);
+        event.repeat.as_mut().unwrap().until = Some(until);
+        event
+    };
+    let days = |first, last| {
+        let (first, last) = (june(first), june(last));
+        let mut event = once("e", &["bo"]);
+        event.what.when = When::Days { first, last };
+        event
+    };
+    for (event, goes) in [
+        (once("e", &["bo"]), false),
+        (daily("e", &["bo"]), true),
+        (until(Until::Count { times: 9 }), false),
+        (until(Until::Count { times: 10 }), true),
+        (until(Until::Date { last: june(9) }), false),
+        (until(Until::Date { last: june(10) }), true),
+        (days(8, 9), false),
+        (days(8, 10), true),
+    ] {
+        let first = |fact| Entry {
+            id: id("own"),
+            by: dot("ana"),
+            at: 0,
+            fact,
+        };
+        let mut calendar = Calendar::begin(1, &first(Fact::Own {})).unwrap();
+        let text = format!("{event:?}");
+        let mut write = |number, name: &str, by: &str, fact| {
+            let entry = Entry {
+                id: id(name),
+                by: dot(by),
+                ..first(fact)
+            };
+            calendar.apply(number, &entry).unwrap();
+        };
+        write(2, "e", "ana", Fact::Added { event });
+        let (from, to, on) = (dot("ana"), dot("di"), june(10));
+        write(3, "h", "di", Fact::HandedOver { from, to, on });
+        assert_eq!(calendar.events().count(), usize::from(!goes), "{text}");
+    }
+}

@@ -231,6 +231,11 @@ where they are invited, and not elsewhere.
   they answer again.
 - Whoever changes an event says which version of it they saw. If someone was
   before them, they are refused with `changed` and read it again.
+- What someone called whom the home has no longer is there for nobody. A host
+  that is no home may say that it stands (`Directory::left`): whoever is
+  invited then sees it, and that its organiser is gone, until the host hands
+  it to someone who organises it from then on (`Calendars::hand_over`). What
+  was only on the calendar of who is gone is not handed over or told of.
 - The time zones are built into the program. When a country changes its
   clocks, a newer kuri-dot is right about it.
 - kuri-dot reminds nobody: the app has the times it shows, and their

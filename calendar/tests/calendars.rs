@@ -36,9 +36,16 @@ fn june(day: i8) -> Date {
 }
 
 /// Everyone may be with everyone, but for the pairs in it and for `nobody`,
-/// who is not there.
+/// who is not there, and those who are gone.
 #[derive(Default)]
-struct Apartness(Mutex<Vec<(Dot, Dot)>>);
+struct Apartness(Mutex<Vec<(Dot, Dot)>>, Mutex<Gone>);
+
+#[derive(Default)]
+struct Gone {
+    dots: Vec<Dot>,
+    /// Whether the host says that their invitations stand.
+    stand: bool,
+}
 
 impl Directory for Apartness {
     fn apart<'a>(&'a self, there: &'a [Dot], new: &'a [Dot]) -> Apart<'a> {
@@ -47,7 +54,11 @@ impl Directory for Apartness {
             for (n, dot) in all.iter().enumerate() {
                 assert!(!all[..n].contains(dot), "{dot} is named twice");
             }
-            if let Some(nobody) = new.iter().find(|dot| dot.as_str() == "nobody") {
+            let gone = self.1.lock().unwrap().dots.clone();
+            let mut not_there = new.iter();
+            if let Some(nobody) =
+                not_there.find(|dot| dot.as_str() == "nobody" || gone.contains(dot))
+            {
                 return Ok(Some((nobody.clone(), nobody.clone())));
             }
             let pairs = self.0.lock().unwrap();
@@ -59,8 +70,19 @@ impl Directory for Apartness {
         })
     }
 
-    fn gone<'a>(&'a self, _: &'a [Dot]) -> Stored<'a, Vec<Dot>> {
-        Box::pin(async { Ok(Vec::new()) })
+    fn gone<'a>(&'a self, dots: &'a [Dot]) -> Stored<'a, Vec<Dot>> {
+        let gone = self.1.lock().unwrap().dots.clone();
+        let gone = dots.iter().filter(|dot| gone.contains(dot));
+        let gone: Vec<Dot> = gone.cloned().collect();
+        Box::pin(async { Ok(gone) })
+    }
+
+    fn left<'a>(&'a self, dots: &'a [Dot]) -> Stored<'a, Vec<Dot>> {
+        let stand = self.1.lock().unwrap().stand;
+        match stand {
+            true => self.gone(dots),
+            false => Box::pin(async { Ok(Vec::new()) }),
+        }
     }
 }
 
@@ -96,6 +118,17 @@ impl Home {
 
     fn part(&self, a: &str, b: &str) {
         self.directory.0.lock().unwrap().push((dot(a), dot(b)));
+    }
+
+    /// `dots` are gone, and nobody else is.
+    fn go(&self, dots: &[&str], stand: bool) {
+        let dots = dots.iter().map(|s| dot(s)).collect();
+        *self.directory.1.lock().unwrap() = Gone { dots, stand };
+    }
+
+    async fn hand_over(&self, name: &str, from: &str, to: &str) -> Result<usize, Fault> {
+        let (from, to) = (dot(from), dot(to));
+        self.it.hand_over(id(name), &from, &to, june(10)).await
     }
 
     fn meet(&self) {
@@ -1140,4 +1173,193 @@ async fn one_log_that_does_not_read_holds_up_nobody_else() {
         .unwrap();
     home.add("bo", "k", event(what("gym", 1, 18, 19), &[]))
         .await;
+}
+
+/// Ana calls on Bo and Cy every day, and has things of her own. She goes on
+/// the tenth.
+async fn left() -> Home {
+    let home = Home::new();
+    home.add(
+        "ana",
+        "daily",
+        daily(what("daily", 1, 9, 10), &["bo", "cy"]),
+    )
+    .await;
+    home.add("ana", "dentist", event(what("dentist", 20, 9, 10), &[]))
+        .await;
+    home.add("ana", "past", event(what("past", 9, 14, 15), &["bo"]))
+        .await;
+    home.add("ana", "last", event(what("last", 10, 14, 15), &["bo"]))
+        .await;
+    home.answer("bo", "ana", "daily", None, Reply::Yes).await;
+    home.go(&["ana"], true);
+    home
+}
+
+#[tokio::test]
+async fn what_someone_gone_called_stands_for_who_is_invited() {
+    let home = left().await;
+    let on = home.on("bo", None, 9, 10).await;
+    assert_eq!(
+        said(&on),
+        ["daily 201", "past 206", "daily 225", "last 230"]
+    );
+    for time in &on {
+        let brief = time.what.as_ref().unwrap();
+        assert!(brief.left && !brief.change);
+        assert_eq!(brief.organiser, dot("ana"));
+    }
+    let daily = home.get("bo", "ana", "daily").await.unwrap();
+    assert!(daily.left && !daily.change);
+    // Nobody changes it, and who is invited still answers.
+    let seen = &daily.version;
+    let off = cancel("ana", "off", "daily", seen, Which::All {});
+    let off = home.it.cancel(&dot("bo"), off).await;
+    assert_eq!(code(off), Code::NotAllowed);
+    home.answer("cy", "ana", "daily", None, Reply::No).await;
+    // Who is not invited sees nothing of hers, nor who is of the rest.
+    assert_eq!(code(home.get("di", "ana", "daily").await), Code::NotFound);
+    assert_eq!(code(home.get("bo", "ana", "dentist").await), Code::NotFound);
+    let bo = dot("bo");
+    let hers = home.it.look(
+        &bo,
+        Look {
+            calendar: own("ana"),
+        },
+    );
+    assert_eq!(code(hers.await), Code::NotFound);
+    // Of a host that does not say so, nothing of hers is there.
+    home.go(&["ana"], false);
+    assert!(home.on("bo", None, 9, 10).await.is_empty());
+    assert_eq!(code(home.get("bo", "ana", "daily").await), Code::NotFound);
+}
+
+#[tokio::test]
+async fn someone_takes_over_what_others_are_invited_to() {
+    let home = left().await;
+    let bo = home.it.updates(&dot("bo"), None).await.unwrap().after;
+    let di = home.it.updates(&dot("di"), None).await.unwrap().after;
+    assert_eq!(home.it.held(&dot("ana"), june(10)).await.unwrap(), 2);
+    assert_eq!(home.hand_over("h", "ana", "di").await.unwrap(), 2);
+    assert_eq!(home.it.held(&dot("ana"), june(10)).await.unwrap(), 0);
+    assert_eq!(home.told("bo", &bo).await.0, [own("bo")]);
+    assert_eq!(home.told("di", &di).await.0, [own("di")]);
+
+    // It is on Di's own calendar, to change, and keeps Di busy; what was over
+    // and what was nobody else's is not.
+    let on = home.on("di", None, 9, 20).await;
+    assert!(on.iter().all(|t| t.what.as_ref().unwrap().change));
+    let named = |title: &str| said(&on).iter().filter(|s| s.starts_with(title)).count();
+    assert_eq!((named("daily"), named("last"), on.len()), (12, 1, 13));
+    assert_eq!(home.busy("bo", "di").await.unwrap()[0], (9, 10, true));
+    assert_eq!(code(home.get("di", "ana", "dentist").await), Code::NotFound);
+    assert_eq!(code(home.get("di", "ana", "past").await), Code::NotFound);
+    let more = add(&own("ana"), "more", event(what("more", 11, 1, 2), &[]));
+    let more = home.it.add(&dot("di"), more).await;
+    assert_eq!(code(more), Code::NotFound);
+
+    // What was answered stands, and Bo changes it as little as before.
+    let daily = home.get("bo", "ana", "daily").await.unwrap();
+    assert_eq!((&daily.organiser, daily.left), (&dot("di"), false));
+    assert_eq!(daily.guests[0].answer, Some(Reply::Yes));
+    let off = |name| cancel("ana", name, "daily", &daily.version, Which::All {});
+    let by_bo = home.it.cancel(&dot("bo"), off("b")).await;
+    assert_eq!(code(by_bo), Code::NotAllowed);
+
+    // From a day on it is another, which is Di's too. Ana is not to be
+    // invited, nor Di to what is theirs.
+    let later = |guests: &[&str]| To::From {
+        on: june(15),
+        now: self::daily(what("later", 15, 11, 12), guests),
+    };
+    for (name, guest, why) in [
+        ("a", "ana", Code::Unreachable),
+        ("d", "di", Code::BadContent),
+    ] {
+        let ask = change("ana", name, "daily", &daily.version, later(&["bo", guest]));
+        assert_eq!(code(home.it.change(&dot("di"), ask).await), why);
+    }
+    let ask = change("ana", "later", "daily", &daily.version, later(&["bo"]));
+    let now = home
+        .it
+        .change(&dot("di"), ask)
+        .await
+        .unwrap()
+        .event
+        .unwrap();
+    assert!(now.change);
+    assert_eq!((now.organiser, now.id), (dot("di"), id("later")));
+    let on = home.on("bo", None, 14, 15).await;
+    assert_eq!(said(&on), ["daily 321", "later 347"]);
+
+    // It reads so from the logs alone, and is over when Di says so.
+    let ask = cancel("ana", "off", "later", &id("later"), Which::All {});
+    home.another().cancel(&dot("di"), ask).await.unwrap();
+    assert!(home.on("bo", None, 15, 16).await.is_empty());
+}
+
+#[tokio::test]
+async fn what_was_taken_over_is_handed_on() {
+    let home = left().await;
+    // Bo was invited, and organises it now.
+    assert_eq!(home.hand_over("h", "ana", "bo").await.unwrap(), 2);
+    let daily = home.get("bo", "ana", "daily").await.unwrap();
+    assert!(daily.change);
+    assert_eq!(daily.event.guests, [dot("cy")]);
+    let brief = home.on("bo", None, 11, 11).await.remove(0).what.unwrap();
+    assert_eq!((brief.invited, brief.answer), (false, None));
+    // To take over from oneself, or as one who is not there, is nothing.
+    assert_eq!(
+        code(home.hand_over("x", "bo", "bo").await),
+        Code::BadRequest
+    );
+    assert_eq!(
+        code(home.hand_over("x", "bo", "nobody").await),
+        Code::Unreachable
+    );
+
+    // Ana is back, and it is not hers to see or to change.
+    home.go(&["bo"], true);
+    assert_eq!(said(&home.on("ana", None, 9, 11).await), ["past 206"]);
+    assert_eq!(code(home.get("ana", "ana", "daily").await), Code::NotFound);
+    assert!(home.get("cy", "ana", "daily").await.unwrap().left);
+    // Only what others are invited to goes on: of `last` none are left.
+    assert_eq!(home.hand_over("i", "bo", "ana").await.unwrap(), 1);
+    assert_eq!(said(&home.on("ana", None, 11, 11).await), ["daily 249"]);
+    let daily = home.get("ana", "ana", "daily").await.unwrap();
+    assert_eq!((daily.change, daily.organiser), (true, dot("ana")));
+}
+
+#[tokio::test]
+async fn what_was_taken_over_outlives_the_calendar_it_was_on() {
+    let home = Home::new();
+    let make = Make {
+        id: id("m"),
+        name: "Team".into(),
+    };
+    let team = home.it.make(&dot("ana"), make).await.unwrap().id;
+    home.share("ana", &team, With::Everyone {}, Some(Level::Write))
+        .await;
+    for (name, guests) in [("meet", &["bo"][..]), ("alone", &[])] {
+        let ask = add(&team, name, event(what(name, 12, 9, 10), guests));
+        home.it.add(&dot("cy"), ask).await.unwrap();
+    }
+    home.go(&["ana"], true);
+    assert_eq!(home.hand_over("h", "ana", "di").await.unwrap(), 1);
+    home.go(&[], true);
+    // It is no more of the calendar, whatever that is shared for.
+    assert_eq!(said(&home.on("cy", None, 12, 12).await), ["alone 273"]);
+    let gone = Delete {
+        calendar: team.clone(),
+        id: id("gone"),
+    };
+    home.it.delete(&dot("ana"), gone).await.unwrap();
+    assert_eq!(said(&home.on("bo", None, 12, 12).await), ["meet 273"]);
+    let meet = home.it.get(&dot("di"), get(&team, "meet", None)).await;
+    let ask = Cancel {
+        calendar: team,
+        ..cancel("ana", "off", "meet", &meet.unwrap().version, Which::All {})
+    };
+    home.it.cancel(&dot("di"), ask).await.unwrap();
+    assert!(home.on("bo", None, 12, 12).await.is_empty());
 }

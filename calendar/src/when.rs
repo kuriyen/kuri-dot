@@ -383,6 +383,24 @@ impl When {
             .collect()
     }
 
+    /// The dates of its times that end on `day` or later, where it is.
+    pub(crate) fn ending_from<'a>(
+        &'a self,
+        repeat: Option<&'a Repeat>,
+        day: Date,
+    ) -> Box<dyn Iterator<Item = Date> + 'a> {
+        let length = match self {
+            When::Timed { start, end, .. } => start.date().until(end.date()),
+            When::Days { first, last } => first.until(*last),
+        };
+        let from = day.saturating_sub(length.map_or(0, |span| span.get_days()).days());
+        let first = self.first();
+        match repeat {
+            None => Box::new(Some(first).into_iter().filter(move |date| *date >= from)),
+            Some(repeat) => Box::new(repeat.dates(first, from)),
+        }
+    }
+
     /// Whether the event has a time that was to begin on `date`.
     pub fn has(&self, repeat: Option<&Repeat>, date: Date) -> bool {
         let first = self.first();

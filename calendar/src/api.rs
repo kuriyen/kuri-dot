@@ -183,6 +183,10 @@ pub struct Brief {
     /// Whether the asker is, and what they answered.
     pub invited: bool,
     pub answer: Option<Reply>,
+    /// As [`EventView`] says them.
+    pub organiser: Dot,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left: bool,
     /// Whether the asker may change it.
     pub change: bool,
 }
@@ -250,6 +254,13 @@ pub struct EventView {
     /// for, or for all. Those the asker is kept from are left out, here and in
     /// `event`, and then the asker may not change it.
     pub guests: Vec<Guest>,
+    /// Who organises it: whose calendar it is on, or who took it over from
+    /// them.
+    pub organiser: Dot,
+    /// They are gone, and nobody has taken it over yet. It stands, those
+    /// invited see it and answer, and nobody can change it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left: bool,
     /// Whether the asker may change it.
     pub change: bool,
 }

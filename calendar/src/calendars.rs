@@ -3,7 +3,8 @@
 //!
 //! **What a dot is invited to is on its own calendar too.** Whoever that is
 //! shared with sees it as they see the rest of it; to change it they need
-//! the calendar it was made on.
+//! the calendar it was made on. So is what a dot took over, which it alone
+//! changes.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -80,7 +81,7 @@ struct Folded {
     of: HashMap<Dot, BTreeSet<CalendarId>>,
     /// Those made that everyone may read.
     open: BTreeSet<CalendarId>,
-    /// What a dot is invited to.
+    /// What a dot is invited to, or took over.
     invited: HashMap<Dot, BTreeSet<(CalendarId, Id)>>,
     /// The latest change to which calendars a dot has and what they are to
     /// it; and to those everyone has.
@@ -107,6 +108,8 @@ struct Asker<'a> {
     known: HashSet<Dot>,
     /// Those who are gone, and may have been kept from them.
     lost: HashSet<Dot>,
+    /// Those who are gone and whose invitations stand.
+    left: HashSet<Dot>,
 }
 
 /// One time that is on a calendar the asker looks at.
@@ -385,6 +388,50 @@ impl Calendars {
         self.changing(me, &ask.calendar, ask.id, fact, &id).await
     }
 
+    /// How many events [`Calendars::hand_over`] would hand over.
+    pub async fn held(&self, from: &Dot, on: Date) -> Result<usize, Fault> {
+        self.follow().await?;
+        let held = self.folded().held(from, on);
+        Ok(held.iter().map(|(_, many, _)| many).sum())
+    }
+
+    /// Makes `to` the organiser of what `from` organises, on whichever
+    /// calendar: all that others are invited to and that has a time ending on
+    /// `on` or later. Nothing else of `from`'s is told or given. Answers how
+    /// many events there were.
+    ///
+    /// Not for a dot to ask: the host does, once `from` is gone, and says
+    /// who takes over. Each calendar is written to by itself: if one fails,
+    /// what was handed over is, and to ask again hands over the rest.
+    pub async fn hand_over(&self, id: Id, from: &Dot, to: &Dot, on: Date) -> Result<usize, Fault> {
+        if from == to {
+            let why = "someone takes over from someone else";
+            return Err(Fault::new(Code::BadRequest, why));
+        }
+        self.follow().await?;
+        let held = self.folded().held(from, on);
+        let mut there: BTreeSet<Dot> = held.iter().flat_map(|(_, _, dots)| dots.clone()).collect();
+        there.insert(from.clone());
+        there.remove(to);
+        let there: Vec<Dot> = there.into_iter().collect();
+        let new = std::slice::from_ref(to);
+        if let Some((one, other)) = self.directory.apart(&there, new).await.map_err(storage)? {
+            return Err(Fault::new(
+                Code::Unreachable,
+                format!("{one} and {other} cannot be on one calendar"),
+            ));
+        }
+        let (from, to) = (from.clone(), to.clone());
+        let entry = self.entry(id, &to.clone(), Fact::HandedOver { from, to, on });
+        let mut many = 0;
+        for (calendar, events, _) in held {
+            self.append(&calendar, &entry).await?;
+            self.settled(&calendar, &entry).await?;
+            many += events;
+        }
+        Ok(many)
+    }
+
     /// Writes `fact` and answers with the event as it is then.
     async fn changing(
         &self,
@@ -483,10 +530,22 @@ impl Calendars {
         let (begun, there, new) = {
             let folded = self.folded();
             let calendar = folded.known(id).ok_or_else(unknown)?;
-            // To someone their host keeps apart from its owner nothing is
-            // there, whoever invited them.
-            if !asker.reached.contains(calendar.owner()) {
-                return Err(unknown());
+            let about = entry.fact.event().and_then(|id| calendar.event_named(id));
+            let answers = matches!(entry.fact, Fact::Answered { .. });
+            // To someone their host keeps apart from who organises it nothing
+            // is there, whoever invited them.
+            let organiser = about.map_or(calendar.owner(), |kept| calendar.organiser(kept));
+            if !asker.reached.contains(organiser) {
+                let invited = about.is_some_and(|kept| kept.event.guests.contains(me));
+                if !asker.left.contains(organiser) || !invited {
+                    return Err(unknown());
+                }
+                if !answers {
+                    return Err(Fault::new(
+                        Code::NotAllowed,
+                        "who organised it is gone, and nobody has taken it over",
+                    ));
+                }
             }
             if written.is_some() {
                 // Someone outside learns nothing, not even that an id is
@@ -496,7 +555,6 @@ impl Calendars {
             }
             // To who has nothing of it, it is as if it were not there.
             let has = asker.level(&calendar).is_some();
-            let about = entry.fact.event().and_then(|id| calendar.event_named(id));
             if about.is_some_and(|kept| !asker.sees(&calendar, kept)) {
                 return Err(if has { no_event() } else { unknown() });
             }
@@ -505,7 +563,6 @@ impl Calendars {
                 _ => fault,
             })?;
             // What they wrote would be before someone who is not to see it.
-            let answers = matches!(entry.fact, Fact::Answered { .. });
             if !answers && about.is_some_and(|kept| !asker.may_change(kept)) {
                 return Err(Fault::new(
                     Code::NotAllowed,
@@ -612,6 +669,7 @@ impl Calendars {
             reached: HashSet::from([me.clone()]),
             known: HashSet::from([me.clone()]),
             lost: HashSet::new(),
+            left: HashSet::new(),
         };
         if others.is_empty() {
             return Ok(asker);
@@ -630,6 +688,12 @@ impl Calendars {
         }
         let known = others.into_iter().filter(|dot| !kept.contains(dot));
         asker.known.extend(known);
+        let away = asker.known.difference(&asker.reached);
+        let away: Vec<Dot> = away.cloned().collect();
+        if !away.is_empty() {
+            let left = directory.left(&away).await.map_err(storage)?;
+            asker.left.extend(left);
+        }
         Ok(asker)
     }
 
@@ -667,12 +731,29 @@ impl Asker<'_> {
     }
 
     /// Whether they may see what the event is, for all that anyone wrote in
-    /// it. On their own calendar, and of what they are invited to, that is so
-    /// also for one who is gone: nobody they were kept from could write it.
+    /// it. On their own calendar, and of what they are invited to or took
+    /// over, that is so also for one who is gone: nobody they were kept from
+    /// could write it.
     fn sees(&self, calendar: &Calendar, kept: &Kept) -> bool {
-        let theirs = calendar.owner() == self.me || kept.event.guests.contains(self.me);
+        let theirs = calendar.organiser(kept) == self.me || kept.event.guests.contains(self.me);
         let mut hands = kept.hands.iter();
         hands.all(|dot| self.known.contains(dot) || theirs && self.lost.contains(dot))
+    }
+
+    /// Whether there is anyone for them who organises it, or who did and is
+    /// gone while it stands.
+    fn stands(&self, calendar: &Calendar, kept: &Kept) -> bool {
+        let organiser = calendar.organiser(kept);
+        self.reached.contains(organiser) || self.left.contains(organiser)
+    }
+
+    /// Whether they may change it as it is.
+    fn changes(&self, calendar: &Calendar, kept: &Kept) -> bool {
+        let may = match &kept.taken {
+            Some(taken) => taken == self.me,
+            None => self.level(calendar) >= Some(Level::Write),
+        };
+        may && self.may_change(kept)
     }
 
     /// Those invited whom they may be told of.
@@ -779,7 +860,34 @@ impl Folded {
         others
     }
 
-    /// What `dot` is invited to, with the calendar it is on.
+    /// What someone who takes over from `from` gets, but for what is on a
+    /// calendar that is set aside: the calendars, how many events on each and
+    /// whom they are about.
+    fn held(&self, from: &Dot, on: Date) -> Vec<(CalendarId, usize, BTreeSet<Dot>)> {
+        let mut ids: BTreeSet<&CalendarId> = self.of.get(from).into_iter().flatten().collect();
+        ids.extend(
+            self.invited
+                .get(from)
+                .into_iter()
+                .flatten()
+                .map(|(id, _)| id),
+        );
+        let own = CalendarId::own(from);
+        ids.insert(&own);
+        ids.retain(|id| !self.broken.contains_key(id));
+        let there = ids.into_iter().filter_map(|id| {
+            let calendar = self.calendars.get(id)?;
+            let (mut many, mut dots) = (0, BTreeSet::new());
+            for kept in calendar.held(from, on) {
+                many += 1;
+                dots.extend(kept.dots().cloned());
+            }
+            (many > 0).then(|| (id.clone(), many, dots))
+        });
+        there.collect()
+    }
+
+    /// What `dot` is invited to or took over, with the calendar it is on.
     fn invitations(&self, dot: &Dot) -> impl Iterator<Item = (&CalendarId, &Calendar, &Kept)> {
         let invited = self.invited.get(dot).into_iter().flatten();
         invited.filter_map(|(id, event)| {
@@ -847,12 +955,12 @@ impl Folded {
         if own {
             for (home, calendar, kept) in self.invitations(owner) {
                 let mine = owner == asker.me;
-                let reached = asker.reached.contains(calendar.owner());
+                let stands = asker.stands(calendar, kept);
                 // The calendar of someone who is gone is there for nobody.
-                if !reached && (mine || asker.known.contains(calendar.owner())) {
+                if !stands && (mine || asker.known.contains(calendar.organiser(kept))) {
                     continue;
                 }
-                let sees = reached && asker.sees(calendar, kept);
+                let sees = stands && asker.sees(calendar, kept);
                 for time in kept.times(days) {
                     let sight = match (sees, mine) {
                         (true, true) => Some(Sight::All),
@@ -879,6 +987,7 @@ impl Folded {
     }
 
     fn time(&self, asker: &Asker, one: &Found) -> TimeView {
+        let calendar = &self.calendars[one.home];
         let Time {
             event: kept,
             what,
@@ -898,7 +1007,9 @@ impl Folded {
             guests: asker.guests(kept).count() as u32,
             invited: kept.event.guests.contains(asker.me),
             answer: kept.answer(asker.me, Some(span.on)),
-            change: asker.may_change(kept) && self.level(asker, one.home) >= Some(Level::Write),
+            organiser: calendar.organiser(kept).clone(),
+            left: asker.left.contains(calendar.organiser(kept)),
+            change: asker.changes(calendar, kept),
         });
         TimeView {
             on: one.on.clone(),
@@ -933,8 +1044,10 @@ impl Folded {
             add(true, time);
         }
         for (_, _, kept) in self.invitations(dot) {
+            let theirs = kept.taken.as_ref() == Some(dot);
             for time in kept.times(days) {
                 match kept.answer(dot, Some(time.span.on)) {
+                    _ if theirs => add(true, time),
                     Some(Reply::No) => {}
                     answer => add(answer == Some(Reply::Yes), time),
                 }
@@ -972,12 +1085,13 @@ impl Folded {
             }
         };
         let what = one.as_ref().map_or(&kept.event.what, |one| &one.what);
-        let reached = asker.reached.contains(calendar.owner());
-        if !reached || !asker.sees(calendar, kept) {
+        if !asker.stands(calendar, kept) || !asker.sees(calendar, kept) {
             return Err(no_event());
         }
-        let here = calendar.sight(asker.me, reached, kept, what);
-        let guests = kept.event.guests.iter();
+        let reached = asker.reached.contains(calendar.organiser(kept));
+        let invited = kept.event.guests.contains(asker.me).then_some(Sight::All);
+        let here = invited.max(calendar.sight(asker.me, reached, kept, what));
+        let guests = kept.event.guests.iter().chain(&kept.taken);
         let theirs = guests.filter_map(|dot| {
             self.level(asker, &CalendarId::own(dot))
                 .filter(|_| dot != asker.me)?
@@ -1006,7 +1120,9 @@ impl Folded {
             on: one,
             apart: kept.once.keys().copied().collect(),
             guests,
-            change: asker.may_change(kept) && asker.level(calendar) >= Some(Level::Write),
+            organiser: calendar.organiser(kept).clone(),
+            left: asker.left.contains(calendar.organiser(kept)),
+            change: asker.changes(calendar, kept),
         })
     }
 

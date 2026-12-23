@@ -33,7 +33,8 @@ pub struct Entry {
     /// id from then on, and for [`Fact::Split`] the later event's.
     pub id: Id,
     /// Who wrote it, as the host proved them to be. Never taken from what a
-    /// request says of itself.
+    /// request says of itself. For [`Fact::HandedOver`], which the host says
+    /// itself, who takes over.
     pub by: Dot,
     /// When, in Unix milliseconds, by the server's clock. For people to
     /// read: no rule depends on it.
@@ -114,6 +115,10 @@ pub enum Fact {
         on: Option<Date>,
         answer: Reply,
     },
+    /// Of the events here that `from` organises, those that others are
+    /// invited to and that have a time ending on the date `on` or later are
+    /// `to`'s to organise from now on. The host says so, once `from` is gone.
+    HandedOver { from: Dot, to: Dot, on: Date },
 }
 
 impl Fact {
@@ -130,7 +135,8 @@ impl Fact {
             | Fact::Once { .. }
             | Fact::Split { .. }
             | Fact::Cancelled { .. }
-            | Fact::Answered { .. } => true,
+            | Fact::Answered { .. }
+            | Fact::HandedOver { .. } => true,
         }
     }
 

@@ -25,6 +25,14 @@ pub trait Directory: Send + Sync {
     /// host's any longer. Whoever is left in a group may take them out.
     fn gone<'a>(&'a self, dots: &'a [Dot]) -> Answer<'a, Vec<Dot>>;
 
+    /// Those of `dots` that are gone and whose invitations stand all the same,
+    /// until someone takes them over: a company's meeting is still on when
+    /// who called it has left. Only what nobody is kept from anyone by may be
+    /// said of here. Nobody's, unless the host says otherwise.
+    fn left<'a>(&'a self, _: &'a [Dot]) -> Answer<'a, Vec<Dot>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     /// Those of `dots` that `by` may be with, in no order. One that is not
     /// there is left out as one that may not be: they are not told apart.
     fn reached<'a>(&'a self, by: &'a Dot, dots: &'a [Dot]) -> Answer<'a, Vec<Dot>> {
