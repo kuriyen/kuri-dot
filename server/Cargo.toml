@@ -1,7 +1,7 @@
 [package]
 name = "kuri-dot"
 version = "0.0.0"
-description = "kuri-dot's service: a home's accounts, starting with its household, served as the Kuri Link app `dot`, and chat between them, as `chat`."
+description = "kuri-dot's service: a home's accounts, starting with its household, served as the Kuri Link app `dot`, chat between them, as `chat`, and their calendars, as `calendar`."
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 ciborium = "0.2.2"
 fs4 = { version = "1.1.1", default-features = false, features = ["sync"] }
+kuri-dot-calendar = { path = "../calendar" }
 kuri-dot-chat = { path = "../chat" }
 kuri-dot-log = { path = "../log" }
 kuri-link = { git = "https://github.com/kuriyen/kuri-link", tag = "v0.8.0" }
@@ -22,5 +23,6 @@ thiserror = "2.0.21"
 tokio = { version = "1.55.0", features = ["io-util", "rt-multi-thread", "macros", "signal", "sync", "time"] }
 
 [dev-dependencies]
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "test-util", "time"] }

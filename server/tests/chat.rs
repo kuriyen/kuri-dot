@@ -7,9 +7,11 @@ mod common;
 use std::time::Duration;
 
 use common::{MINUTE, Running, loopback, start};
+use kuri_dot::calendar;
 use kuri_dot::chat::{APP, DIRECT, DOWNLOAD, FOLLOW, MESSAGES, SAY, UPLOAD};
 use kuri_dot::household::Change;
 use kuri_dot::service::{self, WriteArgs};
+use kuri_dot_calendar::api::{CalendarView, Calendars, List, Make};
 use kuri_dot_chat::api::{
     ConversationView, Cursor, Direct, Download, Event, Follow, MessagePage, MessageView, Messages,
     Say, Upload, Uploaded,
@@ -228,6 +230,20 @@ async fn two_people_talk_and_it_is_kept() {
             ask(&preview, &at, APP, MESSAGES, &messages, &mut program).await;
         assert_eq!(refused.unwrap_err().code, Code::NotMember);
 
+        // The same program has their calendars, beside chat.
+        let make = Make {
+            id: "c".parse().unwrap(),
+            name: "課".into(),
+        };
+        let made: CalendarView = ask(&bo, &at, calendar::APP, calendar::MAKE, &make, &mut program)
+            .await
+            .unwrap();
+        // With whom it is shared is not in a list.
+        let made = CalendarView {
+            shared: None,
+            ..made
+        };
+
         while !state.join("gateway").exists() || state.join("gateway.ticket").exists() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -237,6 +253,17 @@ async fn two_people_talk_and_it_is_kept() {
             .await
             .unwrap();
         assert_eq!(kept, heard);
+        let calendars: Calendars = ask(
+            &bo,
+            &at,
+            calendar::APP,
+            calendar::LIST,
+            &List::default(),
+            &mut program,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calendars.calendars[1..], [made]);
 
         // The stream went with the program, and goes on where it was.
         assert_eq!(next(&mut hearing).await, None);

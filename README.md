@@ -11,6 +11,7 @@ over [Kuri Link](https://github.com/kuriyen/kuri-link).
 > SQLite file behind an interface of its own, and served as the Kuri Link
 > app `dot`. Chat between the home's people is here too, served as the app
 > `chat`, and the home's agents talk there too, with pictures and files.
+> The calendars of them all are served as the app `calendar`.
 > kuri-dot has no pages of its own: those are the Kuri app's.
 
 ## The household
@@ -187,7 +188,8 @@ To keep up with everything:
 4. `resume_expired` means that the logs were put back from a copy older than
    the cursor: read everything again.
 5. An `end` event has the reason in it. After `too_many_streams`, more than
-   8 open for one person, or 64 in the home, wait until someone looks.
+   12 open for one person, or 64 in the home, wait until someone looks. Those
+   of `calendar.follow` count too.
 
 A stream is that short because a device is admitted when it opens one: a
 device that was unpaired hears for a minute more at most.
@@ -198,32 +200,81 @@ learns how much is written in the home, and not where or by whom.
 A fault's message is `<code>: <detail>`, as the household's is;
 `chat/src/fault.rs` lists the codes.
 
-### Writing a client
+## Calendars
 
-`samples/chat/` holds what chat is asked and what it answers, byte for byte,
-one CBOR value in a file: `<method>.args.cbor` and `<method>.reply.cbor`, with
+`calendar/` is calendars themselves, a crate that knows no more of its host
+than chat does: its contract (`calendar/src/api.rs`), its rules
+(`calendar/src/calendar.rs`), and when things are (`calendar/src/when.rs`).
+`server/` serves it to a home, to whom it serves chat, under the service
+`calendar`: whoever pairs a phone or an agent names that app as well. A minor
+and an agent do not invite one another, share with one another or see that
+the other is busy.
+
+- Everyone has a calendar of their own from the start, and may make up to 100
+  more. Those they can reach see when it is busy, and not with what, until
+  its owner says otherwise.
+- A calendar is shared with someone, or with everyone its owner can reach: to
+  see when it is busy, to read, to write, or to manage. What is private on it
+  shows as busy to whoever only reads.
+- An event is at a time of day in a time zone, or on whole days. It repeats
+  every so many days, weeks, months or years, and one of its times, or all
+  from one on, may be changed or called off.
+- Whoever is invited has it on their own calendar, sees who else is, and
+  answers for themselves, once for all or for one time. If the time changes
+  they answer again.
+- Whoever changes an event says which version of it they saw. If someone was
+  before them, they are refused with `changed` and read it again.
+- The time zones are built into the program. When a country changes its
+  clocks, a newer kuri-dot is right about it.
+- kuri-dot reminds nobody: the app has the times it shows, and their
+  reminders.
+
+| Method | What it does |
+|---|---|
+| `calendar.people` | whom the asker may invite and share with, as `chat.people` says it |
+| `calendar.list`, `calendar.look` | the calendars the asker sees, or some people's own; one, with whom it is shared |
+| `calendar.make`, `calendar.name`, `calendar.delete` | makes a calendar, calls it something else, does away with it |
+| `calendar.share` | says what someone, or everyone, may do with one |
+| `calendar.between` | what is on, on up to 100 days |
+| `calendar.busy` | when some people are busy, on up to 35 days |
+| `calendar.get` | an event, or one time of it, with who comes |
+| `calendar.add`, `calendar.change`, `calendar.cancel` | puts an event on a calendar, changes it, calls it off |
+| `calendar.answer` | the asker comes, or does not |
+| `calendar.follow` | opened, not called: tells which calendars to read again, as they change |
+
+`calendar.follow` is a stream as `chat.follow` is, with events of its own:
+`ready`, then `changed` with the calendars on which something is not as it
+was, and whether the list of them is, and a `heartbeat`. To keep up, read
+what is shown after `ready`, and again what a `changed` names. It says
+nothing of what happened, so no one is away too long.
+
+## Writing a client
+
+`samples/chat/` holds what chat is asked and what it answers, and
+`samples/calendar/` the same of calendars, byte for byte, one CBOR value in a
+file: `<method>.args.cbor` and `<method>.reply.cbor`, with
 one more word in the name where a method has several.
 `follow.event.<kind>.cbor` is one event and `follow.stream.bin` a stream as it
 comes, frames and all; `faults.cbor` is a refusal of every code; `later.…` is
-what a newer kuri-dot might answer. A test records them from a chat that
+what a newer kuri-dot might answer. A test records them from an app that
 runs, and fails when they are no longer what it says. Compare values and not
 bytes: the order of a map's keys is no promise.
 
 The app on a phone and the kuri-dot at home are not updated on the same day.
 So, from the first tagged release on:
 
-- **What chat answers only grows.** A client may meet a field, a kind of
+- **What they answer only grows.** A client may meet a field, a kind of
   event, a type of block or a fault's code that it does not know. It passes
   over the field or the event. In place of the block it shows that there is
   something it cannot show, and it does not edit that message, which would
   lose the block. The code is a refusal like any other.
-- **What chat is asked is read whole or refused.** A kuri-dot that does not
+- **What they are asked is read whole or refused.** A kuri-dot that does not
   know an argument, or a block in a message, does not leave it out: what was
   said would not be what was meant. So whatever cannot do without something
   new is a new method, and a client that is told there is no such method does
   without it.
 - **Nothing is renamed, taken away or given another meaning.** What has to
-  change like that comes as new methods, `chat2.…`, beside the old ones in
+  change like that comes as new methods, as `chat2.…`, beside the old ones in
   the same app and over the same logs, so that a device paired for the app is
   not paired again. The old ones go in a later release, which says so.
 
@@ -234,7 +285,8 @@ kuri-dot STATE
 ```
 
 STATE is a folder kuri-dot keeps everything in: the household's log
-(`household.sqlite`), chat's (`chat.sqlite`), the files in chat (`files/`),
+(`household.sqlite`), chat's (`chat.sqlite`), the calendars'
+(`calendar.sqlite`), the files in chat (`files/`),
 its key, and the gateway's address. Whoever copies it copies `chat.sqlite`
 before `files/`, so that no message in the copy is without its file. It pairs with the gateway once, from a back-end ticket left in STATE
 as `gateway.ticket`, which it removes; from then on it finds the gateway by

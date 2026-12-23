@@ -1650,6 +1650,8 @@ version = "0.0.0"
 dependencies = [
  "ciborium",
  "fs4",
+ "jiff",
+ "kuri-dot-calendar",
  "kuri-dot-chat",
  "kuri-dot-log",
  "kuri-link",

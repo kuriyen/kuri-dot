@@ -75,9 +75,9 @@ pub const HEARTBEAT: Duration = Duration::from_secs(20);
 /// How long past its life a stream may take to write what it began.
 const GRACE: Duration = Duration::from_secs(5);
 
-/// The most streams one person may have open, on all their devices, and the
-/// most there may be in all. One more closes an old one.
-pub const MAX_OF_ONE: usize = 8;
+/// The most streams one person may have open, on all their devices and of
+/// every app, and the most there may be in all. One more closes an old one.
+pub const MAX_OF_ONE: usize = 12;
 pub const MAX_STREAMS: usize = 64;
 
 /// The streams that are open.

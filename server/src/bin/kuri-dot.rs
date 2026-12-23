@@ -1,11 +1,12 @@
 //! `kuri-dot STATE`: serves the household kept in STATE as the Kuri Link app
-//! `dot`, and chat between its people as `chat`, registered with the home's
-//! gateway as a back end.
+//! `dot`, chat between its people as `chat`, and their calendars as
+//! `calendar`, registered with the home's gateway as a back end.
 //!
 //! STATE is a folder kuri-dot keeps everything in, and the command line
 //! names nothing else, no host included:
 //! - `household.sqlite`, the household's log;
 //! - `chat.sqlite`, chat's logs;
+//! - `calendar.sqlite`, the calendars' logs;
 //! - `files`, a folder of the files in chat;
 //! - `backend.key`, kuri-dot's own key, made at the first start;
 //! - `gateway.ticket`, a back-end ticket from the gateway, left there once
@@ -16,8 +17,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use kuri_dot::calendar::{self, CalendarService};
 use kuri_dot::chat::{self, ChatService};
 use kuri_dot::files::{Folder, sync_dir};
+use kuri_dot::follow::Streams;
 use kuri_dot::logs::Logs;
 use kuri_dot::service::{APP, Dot};
 use kuri_dot::store::Sqlite;
@@ -42,8 +45,11 @@ async fn run() -> Result<(), String> {
     let dot = Dot::new(Box::new(log)).map_err(|f| f.to_string())?;
     let logs = Logs::open(&state.join("chat.sqlite")).map_err(|e| e.to_string())?;
     let files = Folder::open(&state.join("files")).map_err(|e| e.to_string())?;
-    let chats = ChatService::new(Arc::new(logs), files, dot.residents());
+    let streams = Streams::default();
+    let chats = ChatService::new(Arc::new(logs), files, dot.residents()).sharing(streams.clone());
     tokio::spawn(chats.sweeping());
+    let logs = Logs::open(&state.join("calendar.sqlite")).map_err(|e| e.to_string())?;
+    let calendars = CalendarService::new(Arc::new(logs), dot.residents(), streams);
 
     let key_path = state.join("backend.key");
     let gateway_file = state.join("gateway");
@@ -55,6 +61,7 @@ async fn run() -> Result<(), String> {
         .relays(Relays::None)
         .serve(APP, dot)
         .serve(chat::APP, chats)
+        .serve(calendar::APP, calendars)
         .behind_gateway(gateway.addr().clone())
         .bind()
         .await
@@ -81,8 +88,9 @@ async fn run() -> Result<(), String> {
         }
     };
     eprintln!(
-        "serving {APP} and {} as {} through the gateway {}",
+        "serving {APP}, {} and {} as {} through the gateway {}",
         chat::APP,
+        calendar::APP,
         node.id().fmt_short(),
         gateway.id.fmt_short(),
     );

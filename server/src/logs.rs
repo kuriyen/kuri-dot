@@ -1,22 +1,22 @@
-//! Chat's logs in an embedded SQLite file of their own, behind
-//! [`kuri_dot_chat::Store`].
+//! Logs in an embedded SQLite file, behind [`kuri_dot_log::Store`]: chat's
+//! in one of its own, and the calendars' in another.
 //!
-//! Not the household's file: the two are written at different paces and by
-//! different rules. A backup takes both, and chat's can be put back from a
-//! copy without the household's. The household is not to be put back to a
-//! time before chat's: it would no longer know every name it has given, and
-//! whoever was given one again would be in the conversations of the person
-//! who had it first.
+//! Neither is the household's file: they are written at different paces and
+//! by different rules. A backup takes all of them, and either of these can be
+//! put back from a copy without the household's. The household is not to be
+//! put back to a time before theirs: it would no longer know every name it
+//! has given, and whoever was given one again would be in the conversations
+//! of the person who had it first, and have their calendars.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use kuri_dot_chat::store::{self, Answer, Change, Row};
-use kuri_dot_chat::{Store, StoreError};
+use kuri_dot_log::store::{self, Answer, Change, Row};
+use kuri_dot_log::{Store, StoreError};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use tokio::sync::watch;
 
-/// Chat's logs in a SQLite file.
+/// Logs in a SQLite file.
 #[derive(Debug, Clone)]
 pub struct Logs {
     db: Arc<Mutex<Connection>>,
@@ -28,7 +28,7 @@ pub struct Logs {
 /// The layout this version writes, kept in SQLite's `user_version`.
 ///
 /// It covers what an entry may say as well as the tables: a kuri-dot that
-/// does not know a kind of entry cannot read a conversation past it.
+/// does not know a kind of entry cannot read a log past it.
 const LAYOUT: i64 = 1;
 
 fn layout(db: &Connection) -> rusqlite::Result<i64> {
@@ -107,8 +107,8 @@ impl Logs {
                 ask(&mut db)
             })
             .await
-            .map_err(|e| StoreError(format!("chat's logs: the call stopped: {e}")))?
-            .map_err(|e| StoreError(format!("chat's logs: {e}")))
+            .map_err(|e| StoreError(format!("the logs: the call stopped: {e}")))?
+            .map_err(|e| StoreError(format!("the logs: {e}")))
         })
     }
 }
@@ -228,9 +228,9 @@ mod tests {
 
     #[tokio::test]
     async fn it_does_what_a_store_must() {
-        kuri_dot_chat::store::check(&Logs::in_memory()).await;
+        kuri_dot_log::store::check(&Logs::in_memory()).await;
         let dir = tempfile::tempdir().unwrap();
-        kuri_dot_chat::store::check(&Logs::open(&dir.path().join("chat.sqlite")).unwrap()).await;
+        kuri_dot_log::store::check(&Logs::open(&dir.path().join("chat.sqlite")).unwrap()).await;
     }
 
     #[tokio::test]
