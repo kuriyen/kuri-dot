@@ -1,52 +1,37 @@
 //! Chat between the home's people and its agents, as the Kuri Link app
 //! `chat`.
 //!
-//! **Who.** A person, from the app or its page, by the claims the gateway
-//! puts on their device's request: `person`, a `role` of `app` or `page`,
-//! and `household`. Or an agent, by those it puts on an agent's: `agent`,
-//! `for` and the role `agent`. An agent talks as itself and never as the
-//! person whose it is. A claim that is missing or says anything else is
-//! refused. The claims say who asks; that they are still of the household,
-//! and an agent still that person's, is asked of the household itself,
-//! which may have changed since the gateway last heard. No name in a
-//! request's arguments is ever read as the caller.
+//! Who may use it, and whom they may reach, is [`crate::home`]'s to say:
+//! [`PEOPLE`] answers with that, for it is the household's to know and not
+//! chat's.
 //!
 //! Every method but one is a member's, the ones that only show something
 //! included: a preview page runs changes nobody has agreed to yet, and may
 //! call what merely reads. It must not read what the home says to one
 //! another. The one is [`FORGET`], which is setup's alone.
 //!
-//! **Who has chat.** Once the household says which services the home runs,
-//! chat is for those who were given it, as it says, and their agents.
-//! Whoever was not is not here, as if they were not in the household: they
-//! are named to nobody, and nothing is said to them. Before it says so of any
-//! service, as in a home set up by hand, everyone has it.
-//!
-//! **Whom.** Everyone in the household may reach everyone in it, its agents
-//! included, but for minors: they reach no agent, and no agent reaches them.
-//! [`PEOPLE`] says who that is, and is answered here; it is the household's
-//! to know, not chat's.
-//!
 //! Each other method takes and answers with the type of its name in
 //! [`kuri_dot_chat::api`].
 
 use std::io::{Seek, SeekFrom};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use kuri_dot_chat::api::{Download, Event, Follow, Upload};
-use kuri_dot_chat::chat::Apart;
-use kuri_dot_chat::store::Answer;
-use kuri_dot_chat::{Chat, Code, Directory, Dot, Fault, Store, StoreError};
-use kuri_link::{AppError, BoxFuture, Caller, OpenHandler, Role, Service, Value, to_value};
+use kuri_dot_chat::api::{Cursor, Download, Event, Follow, Upload};
+use kuri_dot_chat::chat::Updates;
+use kuri_dot_chat::{Chat, Code, Dot, Fault, Store, StoreError};
+use kuri_link::{AppError, BoxFuture, Caller, OpenHandler, Service, Value, to_value};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::files::Folder;
-use crate::follow::{self, Streams};
-use crate::household::{Display, Household, Name};
+use crate::follow::{self, Followed, News, Streams};
+use crate::home::{self, Home, Refused};
+use crate::household::Name;
 use crate::service::{Residents, is_setup};
 use crate::transfer::{self, Transfers};
+
+pub use crate::home::{OneAgent, OnePerson, People};
 
 /// The Kuri Link application chat is served as.
 pub const APP: &str = "chat";
@@ -85,33 +70,6 @@ pub const METHODS: [&str; 17] = [
 /// How often the files no message has are cleared away.
 const SWEEP: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// What [`PEOPLE`] answers with.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct People {
-    /// The asker, a person or an agent.
-    pub me: OnePerson,
-    /// The other people the asker may reach, by name.
-    pub people: Vec<OnePerson>,
-    /// The other agents they may reach, by name.
-    pub agents: Vec<OneAgent>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OnePerson {
-    pub dot: Dot,
-    /// What they are called; none if nothing but their name.
-    pub display: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OneAgent {
-    pub dot: Dot,
-    pub display: Option<String>,
-    /// Whose it is.
-    #[serde(rename = "for")]
-    pub acts_for: Dot,
-}
-
 /// [`FORGET`]: the change to the household numbered `number` took chat from
 /// `person`, or took them out of it.
 ///
@@ -143,7 +101,7 @@ type Opened = Result<OpenHandler, AppError>;
 pub struct ChatService {
     chat: Arc<Chat>,
     files: Folder,
-    residents: Residents,
+    home: Home,
     streams: Streams,
     transfers: Transfers,
 }
@@ -158,7 +116,7 @@ impl ChatService {
     /// Chat with its logs in `store` and its files in `files`, for the
     /// people `residents` knows.
     pub fn new(store: Arc<dyn Store>, files: Folder, residents: Residents) -> ChatService {
-        ChatService::with_clock(store, files, residents, now)
+        ChatService::with_clock(store, files, residents, home::now)
     }
 
     /// As [`ChatService::new`], with `clock` for the time in Unix
@@ -169,14 +127,25 @@ impl ChatService {
         residents: Residents,
         clock: impl Fn() -> u64 + Send + Sync + 'static,
     ) -> ChatService {
-        let home = Arc::new(Home(residents.clone()));
+        let home = Home::new(residents, APP);
         ChatService {
-            chat: Arc::new(Chat::new(store, Arc::new(files.clone()), home, clock)),
+            chat: Arc::new(Chat::new(
+                store,
+                Arc::new(files.clone()),
+                Arc::new(home.clone()),
+                clock,
+            )),
             files,
-            residents,
+            home,
             streams: Streams::default(),
             transfers: Transfers::default(),
         }
+    }
+
+    /// Counts what is followed here with what is in `streams`.
+    pub fn sharing(mut self, streams: Streams) -> ChatService {
+        self.streams = streams;
+        self
     }
 
     /// Clears away the files no message has, now and then, for as long as it
@@ -195,19 +164,13 @@ impl ChatService {
 
     async fn follow(self: Arc<Self>, caller: Caller, me: Dot, args: Value) -> Opened {
         let Follow { after } = decode(args)?;
-        // Asked before the stream is accepted: a cursor that is no good is
-        // refused, as a call would be.
-        let updates = self.chat.updates(&me, after.as_ref()).await;
-        let updates = updates.map_err(failed)?;
-        let cursor = after.unwrap_or_else(|| updates.after.clone());
-        let first = (Event::Ready { cursor }, updates);
-        let place = self.streams.open(&me);
-        Ok(Box::new(move |duplex| {
-            Box::pin(async move {
-                let admitted = || async { self.who(&caller).await.map(|_| ()) };
-                follow::follow(&self.chat, &me, first, place, duplex, admitted).await;
-            })
-        }))
+        let home = self.home.clone();
+        let admitted = move || {
+            let (home, caller) = (home.clone(), caller.clone());
+            async move { home.who(&caller).await.map(|_| ()).map_err(told) }
+        };
+        let opened = follow::open(self.chat.clone(), &self.streams, me, after, admitted);
+        opened.await.map_err(AppError::Failed)
     }
 
     async fn upload(self: Arc<Self>, me: Dot, args: Value) -> Opened {
@@ -240,74 +203,16 @@ impl ChatService {
         }))
     }
 
-    /// The person or agent asking, if they are one who may.
-    async fn who(&self, caller: &Caller) -> Result<Dot, Fault> {
-        let refused = || {
-            Fault::new(
-                Code::NotMember,
-                "chat is for the home's people, from the app or its page, and its agents",
-            )
-        };
-        let (name, acts_for) = match caller.agent() {
-            Some(agent) => (agent.name, Some(agent.acts_for)),
-            None => {
-                let device = matches!(caller.role(), Some(Role::App | Role::Page));
-                let person = caller.person().filter(|_| device);
-                let person = person.filter(|_| in_household(&caller.claims));
-                (person.ok_or_else(refused)?, None)
-            }
-        };
-        let dot: Dot = name.as_str().parse()?;
-        // Neither passes for the other, whatever name the claims hold.
-        let asker = dot.clone();
-        let of_it = move |h: &Household| match (kind(h, &asker), &acts_for) {
-            (Some(Kind::Person { .. }), None) => true,
-            (Some(Kind::Agent), Some(person)) => h.agents.iter().any(|(name, agent)| {
-                name.as_str() == asker.as_str() && agent.acts_for.as_str() == person.as_str()
-            }),
-            _ => false,
-        };
-        match household(&self.residents, of_it).await {
-            Ok(true) => Ok(dot),
-            Ok(false) => Err(refused()),
-            Err(e) => Err(Fault::new(Code::Storage, e.to_string())),
-        }
-    }
-
     async fn forget(&self, ask: Forget) -> Result<Nothing, Fault> {
         let storage = |e: StoreError| Fault::new(Code::Storage, e.to_string());
         let Forget { person, number: _ } = ask;
-        // Someone removed took their agents with them, and the household no
-        // longer says whose those were: whoever it has no longer goes. Not
-        // whoever has no chat, who may be about to be given it.
         let there = self.chat.in_groups().await?;
-        let theirs = move |h: &Household| {
-            if h.persons.contains_key(&person) && has_chat(h, &person) {
-                return Vec::new();
-            }
-            let leaves = |dot: &Dot| match dot.as_str().parse::<Name>() {
-                Ok(name) if name == person => true,
-                Ok(name) => match h.agents.get(&name) {
-                    Some(agent) => agent.acts_for == person,
-                    None => !h.persons.contains_key(&name),
-                },
-                Err(_) => true,
-            };
-            there.into_iter().filter(leaves).collect::<Vec<Dot>>()
-        };
-        let leaving = household(&self.residents, theirs).await.map_err(storage)?;
+        let leaving = self.home.leaving(person, there).await.map_err(storage)?;
         if !leaving.is_empty() {
             self.chat.leave(&leaving).await?;
         }
         self.streams.wake();
         Ok(Nothing {})
-    }
-
-    async fn people(&self, me: &Dot) -> Result<People, Fault> {
-        let me = me.clone();
-        household(&self.residents, move |h| people(h, &me))
-            .await
-            .map_err(|e| Fault::new(Code::Storage, e.to_string()))?
     }
 }
 
@@ -323,12 +228,12 @@ impl Service for ChatService {
             if method == FORGET && is_setup(&caller) {
                 return answer(self.forget(decode(args)?).await);
             }
-            let me = &self.who(&caller).await.map_err(failed)?;
+            let me = &self.home.who(&caller).await.map_err(refused)?;
             let chat = &self.chat;
             match method.as_str() {
                 PEOPLE => {
                     let Nothing {} = decode(args)?;
-                    answer(self.people(me).await)
+                    answer(self.home.people(me).await.map_err(Fault::from))
                 }
                 DIRECT => answer(chat.direct(me, decode(args)?).await),
                 GROUP => answer(chat.group(me, decode(args)?).await),
@@ -355,7 +260,7 @@ impl Service for ChatService {
         args: Value,
     ) -> BoxFuture<'static, Opened> {
         Box::pin(async move {
-            let me = self.who(&caller).await.map_err(failed)?;
+            let me = self.home.who(&caller).await.map_err(refused)?;
             match method.as_str() {
                 FOLLOW => self.follow(caller, me, args).await,
                 UPLOAD => self.upload(me, args).await,
@@ -371,159 +276,66 @@ impl Service for ChatService {
     }
 }
 
-/// The household as chat's directory.
-struct Home(Residents);
+impl Followed for Chat {
+    type Event = Event;
+    type Cursor = Cursor;
 
-impl Directory for Home {
-    fn apart<'a>(&'a self, there: &'a [Dot], new: &'a [Dot]) -> Apart<'a> {
-        let (there, new) = (there.to_vec(), new.to_vec());
-        household(&self.0, move |h| apart(h, &there, &new))
-    }
-
-    fn gone<'a>(&'a self, dots: &'a [Dot]) -> Answer<'a, Vec<Dot>> {
-        let mut dots = dots.to_vec();
-        household(&self.0, move |h| {
-            dots.retain(|dot| kind(h, dot).is_none());
-            dots
+    async fn updates(&self, me: &Dot, after: Option<&Cursor>) -> Result<News<Chat>, String> {
+        let new = Chat::updates(self, me, after).await;
+        let Updates {
+            events,
+            after,
+            more,
+        } = new.map_err(|fault| fault.to_string())?;
+        Ok(News {
+            events,
+            after,
+            more,
         })
     }
-}
 
-/// What a dot is in the household.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Person { minor: bool },
-    Agent,
-}
-
-/// What `dot` is now; none if the household has them no longer or never had,
-/// or they have no chat.
-fn kind(household: &Household, dot: &Dot) -> Option<Kind> {
-    let name: Name = dot.as_str().parse().ok()?;
-    if let Some(member) = household.persons.get(&name) {
-        let minor = member.minor;
-        return has_chat(household, &name).then_some(Kind::Person { minor });
+    async fn changed(&self, after: &Cursor) -> Result<(), String> {
+        let changed = Chat::changed(self, after).await;
+        changed.map_err(|fault| fault.to_string())
     }
-    let agent = household.agents.get(&name)?;
-    has_chat(household, &agent.acts_for).then_some(Kind::Agent)
-}
 
-/// Whether `person` may use chat. Everyone may where the household has not
-/// been told of any service.
-fn has_chat(household: &Household, person: &Name) -> bool {
-    let chat: Name = APP.parse().expect("a service's name");
-    household.services.is_empty() || household.uses(person, &chat)
-}
-
-/// Whether two that are both here are kept from one another.
-fn kept_apart(a: Kind, b: Kind) -> bool {
-    matches!(
-        (a, b),
-        (Kind::Agent, Kind::Person { minor: true }) | (Kind::Person { minor: true }, Kind::Agent)
-    )
-}
-
-/// See [`Directory::apart`].
-fn apart(household: &Household, there: &[Dot], new: &[Dot]) -> Option<(Dot, Dot)> {
-    let mut before: Vec<(&Dot, Option<Kind>)> = there
-        .iter()
-        .map(|dot| (dot, kind(household, dot)))
-        .collect();
-    for dot in new {
-        let Some(this) = kind(household, dot) else {
-            let other = there.first().unwrap_or(dot);
-            return Some((dot.clone(), other.clone()));
-        };
-        let kept = |(_, other): &&(&Dot, Option<Kind>)| other.is_some_and(|o| kept_apart(this, o));
-        if let Some((other, _)) = before.iter().find(kept) {
-            return Some((dot.clone(), (*other).clone()));
-        }
-        before.push((dot, Some(this)));
+    fn ready(cursor: Cursor) -> Event {
+        Event::Ready { cursor }
     }
-    None
+
+    fn heartbeat() -> Event {
+        Event::Heartbeat {}
+    }
+
+    fn end(fault: String) -> Event {
+        Event::End { fault }
+    }
+
+    fn too_many(why: &str) -> String {
+        Fault::new(Code::TooManyStreams, why).to_string()
+    }
 }
 
-/// Whom `me` may reach: those [`apart`] would let them talk to.
-fn people(household: &Household, me: &Dot) -> Result<People, Fault> {
-    let one = |name: &Name, display: &Option<Display>| {
-        Ok::<_, Fault>(OnePerson {
-            dot: name.as_str().parse()?,
-            display: display.as_ref().map(|d| d.as_str().to_owned()),
-        })
-    };
-    // They were when they were let in, and may have been removed since.
-    let gone = || Fault::new(Code::NotMember, "no longer of the household");
-    let mine = kind(household, me).ok_or_else(gone)?;
-    let (mut asker, mut people, mut agents) = (None, Vec::new(), Vec::new());
-    for (name, member) in &household.persons {
-        let person = one(name, &member.display)?;
-        let theirs = Kind::Person {
-            minor: member.minor,
-        };
-        if person.dot == *me {
-            asker = Some(person);
-        } else if has_chat(household, name) && !kept_apart(mine, theirs) {
-            people.push(person);
+impl From<Refused> for Fault {
+    fn from(refused: Refused) -> Fault {
+        match refused {
+            Refused::NotMember(why) => Fault::new(Code::NotMember, why),
+            Refused::BadId(bad) => bad.into(),
+            Refused::Storage(e) => Fault::new(Code::Storage, e.to_string()),
         }
     }
-    for (name, agent) in &household.agents {
-        let OnePerson { dot, display } = one(name, &agent.display)?;
-        if dot == *me {
-            asker = Some(OnePerson { dot, display });
-        } else if has_chat(household, &agent.acts_for) && !kept_apart(mine, Kind::Agent) {
-            agents.push(OneAgent {
-                dot,
-                display,
-                acts_for: agent.acts_for.as_str().parse()?,
-            });
-        }
-    }
-    Ok(People {
-        me: asker.ok_or_else(gone)?,
-        people,
-        agents,
-    })
 }
 
-/// Asks the household off the async threads: it is locked while a change to
-/// it is written to disk.
-fn household<'a, T: Send + 'static>(
-    residents: &Residents,
-    ask: impl FnOnce(&Household) -> T + Send + 'static,
-) -> Answer<'a, T> {
-    let residents = residents.clone();
-    Box::pin(async move {
-        tokio::task::spawn_blocking(move || residents.look(ask))
-            .await
-            .map_err(|e| StoreError(format!("the household: the call stopped: {e}")))
-    })
+fn told(refused: Refused) -> String {
+    Fault::from(refused).to_string()
 }
 
-/// Whether the claims say, once and plainly, that this is a person of the
-/// household.
-fn in_household(claims: &Value) -> bool {
-    let Value::Map(claims) = claims else {
-        return false;
-    };
-    let said: Vec<&Value> = claims
-        .iter()
-        .filter(|(key, _)| matches!(key, Value::Text(key) if key == "household"))
-        .map(|(_, value)| value)
-        .collect();
-    matches!(said[..], [Value::Bool(true)])
+fn refused(refused: Refused) -> AppError {
+    failed(refused.into())
 }
 
-/// A request's arguments, read. An id that breaks its rule is refused with
-/// its own fault, `bad_id`; anything else that does not read is Kuri Link's
-/// bad arguments.
 fn decode<T: DeserializeOwned>(args: Value) -> Result<T, AppError> {
-    args.deserialized()
-        .map_err(
-            |ciborium::value::Error::Custom(message)| match Fault::parse(&message) {
-                Some(fault) => failed(fault),
-                None => AppError::BadArgs(message),
-            },
-        )
+    home::decode(args, |message| Fault::parse(message).is_some())
 }
 
 fn answer<T: serde::Serialize>(answer: Result<T, Fault>) -> Result<Value, AppError> {
@@ -536,13 +348,6 @@ fn storage(e: impl std::fmt::Display) -> AppError {
 
 fn failed(fault: Fault) -> AppError {
     AppError::Failed(fault.to_string())
-}
-
-/// Unix milliseconds.
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }
 
 #[cfg(test)]

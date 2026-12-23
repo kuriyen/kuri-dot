@@ -1651,6 +1651,7 @@ dependencies = [
  "ciborium",
  "fs4",
  "kuri-dot-chat",
+ "kuri-dot-log",
  "kuri-link",
  "rusqlite",
  "serde",

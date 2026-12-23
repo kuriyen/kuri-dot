@@ -12,6 +12,7 @@ publish = false
 ciborium = "0.2.2"
 fs4 = { version = "1.1.1", default-features = false, features = ["sync"] }
 kuri-dot-chat = { path = "../chat" }
+kuri-dot-log = { path = "../log" }
 kuri-link = { git = "https://github.com/kuriyen/kuri-link", tag = "v0.8.0" }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }

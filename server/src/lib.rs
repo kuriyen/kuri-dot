@@ -7,6 +7,7 @@ pub mod chat;
 pub mod fault;
 pub mod files;
 pub mod follow;
+pub mod home;
 pub mod household;
 pub mod logs;
 #[cfg(test)]

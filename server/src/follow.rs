@@ -1,7 +1,7 @@
-//! `chat.follow`: a person's conversations as they change, on a Kuri Link
-//! stream.
+//! `chat.follow` and `calendar.follow`: what changes for someone, as it does,
+//! on a Kuri Link stream.
 //!
-//! Each [`Event`] is a frame as Kuri Link's own are: its length in 4 bytes,
+//! Each event is a frame as Kuri Link's own are: its length in 4 bytes,
 //! big-endian, then CBOR. The asker sends nothing; closing their side ends
 //! the stream.
 //!
@@ -13,20 +13,58 @@
 //!
 //! **There are only so many.** Every request the gateway forwards here is a
 //! stream of one connection, which takes 100 at a time. Those that stay open
-//! must leave room for the rest, or nothing in the home is answered.
+//! must leave room for the rest, or nothing in the home is answered. So those
+//! of every app are counted together.
 
 use std::future::Future;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use kuri_dot_chat::api::Event;
-use kuri_dot_chat::chat::Updates;
-use kuri_dot_chat::{Chat, Code, Dot, Fault};
-use kuri_link::Duplex;
+use kuri_dot_log::Dot;
+use kuri_link::{Duplex, OpenHandler};
+use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until, timeout_at};
+
+/// What is followed on such a stream: chat, or calendars. A fault is what it
+/// prints as.
+pub trait Followed: Send + Sync + 'static {
+    type Event: Serialize + Send + Sync;
+    type Cursor: Clone + Send + Sync;
+
+    /// What is new for `me` after a cursor; without one, nothing, and the
+    /// cursor of now.
+    fn updates(
+        &self,
+        me: &Dot,
+        after: Option<&Self::Cursor>,
+    ) -> impl Future<Output = Result<News<Self>, String>> + Send;
+
+    /// Answers once anything at all may have changed after a cursor.
+    fn changed(&self, after: &Self::Cursor) -> impl Future<Output = Result<(), String>> + Send;
+
+    /// The first event.
+    fn ready(cursor: Self::Cursor) -> Self::Event;
+
+    fn heartbeat() -> Self::Event;
+
+    /// The last event, when the stream ends for a reason.
+    fn end(fault: String) -> Self::Event;
+
+    /// The fault of a stream closed for a newer one.
+    fn too_many(why: &str) -> String;
+}
+
+/// What is new for someone who follows.
+pub struct News<F: Followed + ?Sized> {
+    pub events: Vec<F::Event>,
+    /// Where to go on.
+    pub after: F::Cursor,
+    /// There is more after that already.
+    pub more: bool,
+}
 
 /// How long a stream lasts, and so how long an unpaired device still hears.
 pub const LIFE: Duration = Duration::from_secs(60);
@@ -142,30 +180,52 @@ impl Drop for Place {
 enum Ended {
     /// Its time is up, or the asker left.
     Quietly,
-    /// Something the asker is told.
-    With(Fault),
+    /// A fault the asker is told.
+    With(String),
     /// It no longer takes what is written, or not in time.
     Broken,
 }
 
-impl From<Fault> for Ended {
-    fn from(fault: Fault) -> Ended {
+impl From<String> for Ended {
+    fn from(fault: String) -> Ended {
         Ended::With(fault)
     }
 }
 
-/// Tells `me` over `duplex` of `first`, which is what changed since they
-/// last followed, and then of what changes, for as long as `admitted` says
-/// they may hear it.
-pub async fn follow<A>(
-    chat: &Chat,
+/// Opens a stream that tells `me` what changed `after` a cursor, and then of
+/// what changes, for as long as `admitted` says they may hear it.
+///
+/// Asked before the stream is accepted: a cursor that is no good is refused,
+/// as a call would be.
+pub async fn open<F: Followed, A>(
+    followed: Arc<F>,
+    streams: &Streams,
+    me: Dot,
+    after: Option<F::Cursor>,
+    admitted: impl Fn() -> A + Send + Sync + 'static,
+) -> Result<OpenHandler, String>
+where
+    A: Future<Output = Result<(), String>> + Send,
+{
+    let updates = followed.updates(&me, after.as_ref()).await?;
+    let ready = F::ready(after.unwrap_or_else(|| updates.after.clone()));
+    let place = streams.open(&me);
+    Ok(Box::new(move |duplex| {
+        Box::pin(async move {
+            follow(&*followed, &me, (ready, updates), place, duplex, admitted).await;
+        })
+    }))
+}
+
+async fn follow<F: Followed, A>(
+    followed: &F,
     me: &Dot,
-    first: (Event, Updates),
+    first: (F::Event, News<F>),
     place: Place,
     duplex: Duplex,
     admitted: impl Fn() -> A,
 ) where
-    A: Future<Output = Result<(), Fault>>,
+    A: Future<Output = Result<(), String>>,
 {
     let Duplex { send, mut recv } = duplex;
     let mut out = Out {
@@ -175,31 +235,32 @@ pub async fn follow<A>(
     };
     // Cut off anywhere when the asker leaves: nobody reads what is left.
     let ended = tokio::select! {
-        ended = tell(chat, me, first, &mut out, admitted) => ended,
+        ended = tell(followed, me, first, &mut out, admitted) => ended,
         () = left(&mut recv) => return,
     };
-    if let Ended::With(fault) = &ended {
-        let fault = fault.to_string();
-        let _ = out.frame(&Event::End { fault }).await;
+    let broken = matches!(ended, Ended::Broken);
+    if let Ended::With(fault) = ended {
+        let _ = out.last(&F::end(fault)).await;
     }
-    if !matches!(ended, Ended::Broken) {
+    if !broken {
         let _ = out.send.shutdown().await;
     }
 }
 
-async fn tell<A>(
-    chat: &Chat,
+async fn tell<F: Followed, A>(
+    followed: &F,
     me: &Dot,
-    (ready, mut updates): (Event, Updates),
+    (ready, mut updates): (F::Event, News<F>),
     out: &mut Out,
     admitted: impl Fn() -> A,
 ) -> Ended
 where
-    A: Future<Output = Result<(), Fault>>,
+    A: Future<Output = Result<(), String>>,
 {
     let start = Instant::now();
     let mut beat = interval_at(start + HEARTBEAT, HEARTBEAT);
     beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let closed = || F::too_many("closed for a newer one; follow again only when someone looks");
     let result: Result<(), Ended> = async {
         out.event(&ready).await?;
         loop {
@@ -212,16 +273,16 @@ where
                 // Woken, or closed.
                 woken = out.place.open.changed() => woken.map_err(|_| closed())?,
                 () = std::future::ready(()), if updates.more => {}
-                changed = chat.changed(&updates.after) => changed?,
+                changed = followed.changed(&updates.after) => changed?,
                 // Then looks for itself too: another process may have
                 // written without this one hearing of it.
                 _ = beat.tick() => {
                     admitted().await?;
-                    out.event(&Event::Heartbeat {}).await?;
+                    out.event(&F::heartbeat()).await?;
                 }
             }
             admitted().await?;
-            updates = chat.updates(me, Some(&updates.after)).await?;
+            updates = followed.updates(me, Some(&updates.after)).await?;
         }
     }
     .await;
@@ -229,13 +290,6 @@ where
         Ok(()) => Ended::Quietly,
         Err(ended) => ended,
     }
-}
-
-fn closed() -> Fault {
-    Fault::new(
-        Code::TooManyStreams,
-        "closed for a newer one; follow again only when someone looks",
-    )
 }
 
 struct Out {
@@ -248,7 +302,7 @@ struct Out {
 impl Out {
     /// Writes one event. An asker who does not read is not waited for once
     /// the place is wanted, nor past the stream's life.
-    async fn event(&mut self, event: &Event) -> Result<(), Ended> {
+    async fn event(&mut self, event: &impl Serialize) -> Result<(), Ended> {
         let frame = frame(event);
         let written = tokio::select! {
             biased;
@@ -262,13 +316,13 @@ impl Out {
     }
 
     /// Writes the last event, whether or not the place is still there.
-    async fn frame(&mut self, event: &Event) -> io::Result<()> {
+    async fn last(&mut self, event: &impl Serialize) -> io::Result<()> {
         let soon = Instant::now() + GRACE;
         timeout_at(soon, self.send.write_all(&frame(event))).await?
     }
 }
 
-fn frame(event: &Event) -> Vec<u8> {
+fn frame(event: &impl Serialize) -> Vec<u8> {
     let mut frame = vec![0; 4];
     ciborium::into_writer(event, &mut frame).expect("an event serializes");
     let length = u32::try_from(frame.len() - 4).expect("an event is far below 4 GiB");
