@@ -208,18 +208,43 @@ impl Directory for Home {
             dots
         })
     }
+
+    /// Whoever the household has no longer may have been a minor or an
+    /// agent: they are kept from the one and from the other.
+    fn kept<'a>(&'a self, by: &'a Dot, dots: &'a [Dot]) -> Answer<'a, Vec<Dot>> {
+        let (by, mut dots) = (by.clone(), dots.to_vec());
+        self.look(move |h, _| {
+            let mine = resident(h, &by).map(|(kind, _)| kind);
+            dots.retain(|dot| {
+                let theirs = resident(h, dot).map(|(kind, _)| kind);
+                *dot != by
+                    && match (mine, theirs) {
+                        (Some(mine), Some(theirs)) => kept_apart(mine, theirs),
+                        (Some(Kind::Person { minor: false }), None) => false,
+                        _ => true,
+                    }
+            });
+            dots
+        })
+    }
 }
 
-/// What `dot` is now; none if the household has them no longer or never had,
-/// or they have not the app.
-fn kind(household: &Household, app: &Name, dot: &Dot) -> Option<Kind> {
+/// What `dot` is now, and whose services it uses; none if the household has
+/// them no longer or never had.
+fn resident(household: &Household, dot: &Dot) -> Option<(Kind, Name)> {
     let name: Name = dot.as_str().parse().ok()?;
     if let Some(member) = household.persons.get(&name) {
         let minor = member.minor;
-        return has(household, app, &name).then_some(Kind::Person { minor });
+        return Some((Kind::Person { minor }, name));
     }
     let agent = household.agents.get(&name)?;
-    has(household, app, &agent.acts_for).then_some(Kind::Agent)
+    Some((Kind::Agent, agent.acts_for.clone()))
+}
+
+/// The same, and none if they have not the app.
+fn kind(household: &Household, app: &Name, dot: &Dot) -> Option<Kind> {
+    let (kind, person) = resident(household, dot)?;
+    has(household, app, &person).then_some(kind)
 }
 
 /// Whether `person` may use `app`. Everyone may where the household has not

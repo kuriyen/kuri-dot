@@ -289,6 +289,35 @@ mod tests {
         }
     }
 
+    async fn share(home: &Home<CalendarService>, by: &str, whose: &CalendarId, with: &str) {
+        let share = api::Share {
+            calendar: whose.clone(),
+            id: format!("with-{with}").parse().unwrap(),
+            with: With::Dot { dot: dot(with) },
+            level: Some(Level::Write),
+        };
+        let _: api::CalendarView = ask(home, by, SHARE, &share).await.unwrap();
+    }
+
+    /// What is on it that day, as `by` sees it; none for what is only there.
+    async fn titles(
+        home: &Home<CalendarService>,
+        by: &str,
+        on: &CalendarId,
+    ) -> Vec<Option<String>> {
+        let day = jiff::civil::date(2026, 1, 6);
+        let between = api::Between {
+            first: day,
+            last: day,
+            zone: "Europe/Paris".into(),
+            calendars: Some(vec![on.clone()]),
+            from: 0,
+        };
+        let times: api::Times = ask(home, by, BETWEEN, &between).await.unwrap();
+        let title = |t: api::TimeView| t.what.map(|what| what.title);
+        times.times.into_iter().map(title).collect()
+    }
+
     fn busy(of: &str) -> api::Busy {
         let day = jiff::civil::date(2026, 1, 6);
         api::Busy {
@@ -347,6 +376,54 @@ mod tests {
             };
             let refused = ask::<api::CalendarView>(&home, one, LOOK, &look).await;
             assert_eq!(refused.unwrap_err(), Code::NotFound);
+        }
+    }
+
+    /// With an adult's calendar between them: cy is a minor, and helper is
+    /// ana's agent.
+    #[tokio::test]
+    async fn a_minor_and_an_agent_do_not_meet_on_anothers_calendar() {
+        for (one, other) in [("cy", "helper"), ("helper", "cy")] {
+            let home = home();
+            let ana = own(&home, "ana").await;
+            for dot in [one, other] {
+                share(&home, "ana", &ana, dot).await;
+            }
+            let refused = ask::<api::EventView>(&home, one, ADD, &lunch(&ana, "e", other)).await;
+            assert_eq!(refused.unwrap_err(), Code::Unreachable);
+            let wrote = lunch(&ana, "e", "bo");
+            let _: api::EventView = ask(&home, one, ADD, &wrote).await.unwrap();
+            assert_eq!(titles(&home, "ana", &ana).await, [Some("lunch".into())]);
+            assert_eq!(titles(&home, one, &ana).await, [Some("lunch".into())]);
+            assert_eq!(titles(&home, other, &ana).await, [None]);
+        }
+    }
+
+    /// Of who was removed, the household does not say what they were.
+    #[tokio::test]
+    async fn what_someone_wrote_who_is_gone_stays_where_it_was_let_in() {
+        let mut home = home();
+        let cy = own(&home, "cy").await;
+        let ana = own(&home, "ana").await;
+        for (whose, name) in [(&cy, "cy"), (&ana, "ana")] {
+            share(&home, name, whose, "bo").await;
+            let wrote = lunch(whose, "e", "bo");
+            let _: api::EventView = ask(&home, "bo", ADD, &wrote).await.unwrap();
+        }
+        for dot in ["cy", "helper"] {
+            share(&home, "ana", &ana, dot).await;
+            assert_eq!(titles(&home, dot, &ana).await, [Some("lunch".into())]);
+        }
+        home.change(Change::RemovePerson {
+            person: "bo".parse().unwrap(),
+        });
+        // On one's own calendar it is there as before.
+        assert_eq!(titles(&home, "cy", &cy).await, [Some("lunch".into())]);
+        assert_eq!(titles(&home, "ana", &ana).await, [Some("lunch".into())]);
+        // On another's, a minor cannot be told whether an agent wrote it, nor
+        // an agent whether a minor did.
+        for dot in ["cy", "helper"] {
+            assert_eq!(titles(&home, dot, &ana).await, [None]);
         }
     }
 

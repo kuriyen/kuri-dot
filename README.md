@@ -206,9 +206,16 @@ A fault's message is `<code>: <detail>`, as the household's is;
 than chat does: its contract (`calendar/src/api.rs`), its rules
 (`calendar/src/calendar.rs`), and when things are (`calendar/src/when.rs`).
 `server/` serves it to a home, to whom it serves chat, under the service
-`calendar`: whoever pairs a phone or an agent names that app as well. A minor
-and an agent do not invite one another, share with one another or see that
-the other is busy.
+`calendar`: whoever pairs a phone or an agent names that app as well.
+
+A minor and an agent do not invite one another, share with one another or see
+that the other is busy. Nor do they meet on anyone else's calendar, which may
+be shared with both: neither invites the other there or sees anything of an
+event the other ever had a hand in, but that the calendar's owner is busy;
+and neither is told that the other is invited, nor changes what they are
+invited to. Of someone who was removed the household does not say what they
+were: a minor and an agent see what they wrote on their own calendar and
+where they are invited, and not elsewhere.
 
 - Everyone has a calendar of their own from the start, and may make up to 100
   more. Those they can reach see when it is busy, and not with what, until

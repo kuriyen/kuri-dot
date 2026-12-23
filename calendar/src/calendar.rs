@@ -11,6 +11,8 @@
 //!   if it is not the last ([`Fact`]).
 //! - Whoever is invited answers for themselves. If the event is moved, what
 //!   was answered before is no answer any more, but that of who moved it.
+//! - Nobody is shown what someone wrote whom their host keeps them from, nor
+//!   told of them, whoever's calendar it is on.
 //! - What is said of one time of an event that repeats goes before what is
 //!   said of all, for as long as the event has that time. What was not said
 //!   of that one alone goes along with the event.
@@ -36,6 +38,9 @@ pub const MAX_SHARED: usize = 500;
 pub struct Calendar {
     /// What it is called; `None` for a dot's own.
     name: Option<String>,
+    /// Who called it that, and what its owner last did.
+    named: Dot,
+    owners_name: Option<String>,
     owner: Dot,
     everyone: Option<Level>,
     shared: BTreeMap<Dot, Level>,
@@ -62,6 +67,9 @@ pub struct Kept {
     pub by: Dot,
     pub at: u64,
     pub event: Event,
+    /// Everyone who ever changed it, and who put it there: any of what it
+    /// says may be theirs.
+    pub hands: BTreeSet<Dot>,
     /// The entry that last changed it, which whoever changes it next names.
     /// An answer is no change.
     pub version: Id,
@@ -118,7 +126,8 @@ pub enum Sight {
 }
 
 impl Level {
-    /// How much of what is on a calendar one sees with it.
+    /// How much of what is on a calendar one sees with it. Of what is private
+    /// and keeps nobody busy, who only reads sees nothing at all.
     pub fn sight(self, what: &What) -> Option<Sight> {
         match self {
             Level::Write | Level::Manage => Some(Sight::All),
@@ -138,6 +147,8 @@ impl Calendar {
     pub(crate) fn own(dot: Dot) -> Calendar {
         Calendar {
             name: None,
+            named: dot.clone(),
+            owners_name: None,
             owner: dot,
             everyone: Some(Level::Busy),
             shared: BTreeMap::new(),
@@ -156,6 +167,7 @@ impl Calendar {
             Fact::Made { name } => {
                 check_name(name)?;
                 calendar.name = Some(name.clone());
+                calendar.owners_name = Some(name.clone());
                 calendar.everyone = None;
             }
             _ => return no(Code::NotFound, "the calendar has not begun"),
@@ -341,7 +353,13 @@ impl Calendar {
             Fact::Own {} | Fact::Made { .. } => {
                 unreachable!("refused by check: a calendar begins once")
             }
-            Fact::Named { name } => self.name = Some(name.clone()),
+            Fact::Named { name } => {
+                self.name = Some(name.clone());
+                self.named = entry.by.clone();
+                if entry.by == self.owner {
+                    self.owners_name = Some(name.clone());
+                }
+            }
             Fact::Deleted {} => {
                 self.deleted = true;
                 self.events.clear();
@@ -355,23 +373,24 @@ impl Calendar {
                     self.shared.remove(dot);
                 }
             },
-            Fact::Added { event } => self.add(number, entry, event),
+            Fact::Added { event } => self.add(number, entry, event, BTreeSet::new()),
             Fact::Changed { event, now, .. } => {
                 let kept = self.events.get_mut(event).expect("checked");
-                kept.version = entry.id.clone();
+                kept.changed(entry);
                 kept.change(number, &entry.by, now);
             }
             Fact::Once { event, on, now, .. } => {
                 let kept = self.events.get_mut(event).expect("checked");
-                kept.version = entry.id.clone();
+                kept.changed(entry);
                 kept.change_once(number, &entry.by, *on, now.as_ref());
             }
             Fact::Split { event, on, now, .. } => {
                 let kept = self.events.get_mut(event).expect("checked");
-                kept.version = entry.id.clone();
+                kept.changed(entry);
                 kept.end_before(*on);
+                let hands = kept.hands.clone();
                 if let Some(now) = now {
-                    self.add(number, entry, now);
+                    self.add(number, entry, now, hands);
                 }
             }
             Fact::Cancelled { event, .. } => {
@@ -391,7 +410,9 @@ impl Calendar {
         Ok(())
     }
 
-    fn add(&mut self, number: u64, entry: &Entry, event: &Event) {
+    /// Puts `event` on it, which may say what `hands` said before.
+    fn add(&mut self, number: u64, entry: &Entry, event: &Event, mut hands: BTreeSet<Dot>) {
+        hands.insert(entry.by.clone());
         self.events.insert(
             entry.id.clone(),
             Kept {
@@ -399,6 +420,7 @@ impl Calendar {
                 by: entry.by.clone(),
                 at: entry.at,
                 event: event.clone(),
+                hands,
                 version: entry.id.clone(),
                 moved: number,
                 once: BTreeMap::new(),
@@ -410,6 +432,16 @@ impl Calendar {
     /// What it is called; `None` for a dot's own.
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
+    }
+
+    /// Who called it that.
+    pub fn named(&self) -> &Dot {
+        &self.named
+    }
+
+    /// What its owner called it last; `None` for a dot's own.
+    pub fn owners_name(&self) -> Option<&str> {
+        self.owners_name.as_deref()
     }
 
     pub fn owner(&self) -> &Dot {
@@ -485,10 +517,10 @@ impl Calendar {
         about
     }
 
-    /// Whom `fact` brings in, and those they come to be with: the host says
-    /// whether they may.
-    pub(crate) fn joining(&self, fact: &Fact) -> (Vec<Dot>, Vec<Dot>) {
-        let owner = std::slice::from_ref(&self.owner);
+    /// Whom `fact`, written by `by`, brings in, and those they come to be
+    /// with: the owner, who wrote any of it, and who is invited already. The
+    /// host says whether they may.
+    pub(crate) fn joining(&self, by: &Dot, fact: &Fact) -> (Vec<Dot>, Vec<Dot>) {
         let guests = |id| {
             self.events
                 .get(id)
@@ -508,17 +540,18 @@ impl Calendar {
             } if !self.shared.contains_key(dot) => (&[], std::slice::from_ref(dot)),
             _ => (&[], &[]),
         };
-        let stay = there
-            .iter()
-            .filter(|dot| new.contains(dot) && **dot != self.owner);
-        let mut with = owner.to_vec();
-        with.extend(stay.cloned());
+        let mut with: BTreeSet<&Dot> = there.iter().filter(|dot| new.contains(dot)).collect();
+        with.extend([&self.owner, by]);
+        let named = fact.event().and_then(|id| self.events.get(id));
+        let hands = named.into_iter().flat_map(|kept| &kept.hands);
+        // One who is brought in is asked about as the others are.
+        with.extend(hands.filter(|dot| !new.contains(dot)));
         let new = new
             .iter()
             .filter(|dot| !with.contains(dot))
             .cloned()
             .collect();
-        (with, new)
+        (with.into_iter().cloned().collect(), new)
     }
 
     pub(crate) fn event_named(&self, id: &Id) -> Option<&Kept> {
@@ -541,6 +574,12 @@ impl Calendar {
 }
 
 impl Kept {
+    /// Everyone it says anything of or from: who wrote it, and who is
+    /// invited.
+    pub(crate) fn dots(&self) -> impl Iterator<Item = &Dot> {
+        self.hands.iter().chain(&self.event.guests)
+    }
+
     /// That it repeats, and has a time that was to begin on that date.
     fn repeats_on(&self, on: Date) -> Result<(), Fault> {
         let Some(repeat) = &self.event.repeat else {
@@ -550,6 +589,11 @@ impl Kept {
             return no(Code::NotFound, format!("it has no time on {on}"));
         }
         Ok(())
+    }
+
+    fn changed(&mut self, by: &Entry) {
+        self.version = by.id.clone();
+        self.hands.insert(by.by.clone());
     }
 
     fn change(&mut self, number: u64, by: &Dot, now: &Event) {

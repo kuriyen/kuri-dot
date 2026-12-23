@@ -39,6 +39,20 @@ pub trait Directory: Send + Sync {
             Ok(reached)
         })
     }
+
+    /// Those of `dots` that `by` is kept from: neither is to be shown what
+    /// the other wrote. One that is gone is among them where the host cannot
+    /// say that they were not.
+    fn kept<'a>(&'a self, by: &'a Dot, dots: &'a [Dot]) -> Answer<'a, Vec<Dot>> {
+        Box::pin(async move {
+            let reached = self.reached(by, dots).await?;
+            let mut kept = dots.to_vec();
+            kept.retain(|dot| !reached.contains(dot));
+            let gone = self.gone(&kept).await?;
+            kept.retain(|dot| !gone.contains(dot));
+            Ok(kept)
+        })
+    }
 }
 
 /// What a [`Directory`] answers with.

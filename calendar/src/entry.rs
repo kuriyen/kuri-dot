@@ -134,6 +134,18 @@ impl Fact {
         }
     }
 
+    /// The event there is already that it is about, if it is about one.
+    pub(crate) fn event(&self) -> Option<&Id> {
+        match self {
+            Fact::Changed { event, .. }
+            | Fact::Once { event, .. }
+            | Fact::Split { event, .. }
+            | Fact::Cancelled { event, .. }
+            | Fact::Answered { event, .. } => Some(event),
+            _ => None,
+        }
+    }
+
     /// The time it sets, if it sets one.
     pub(crate) fn when(&self) -> Option<&When> {
         match self {

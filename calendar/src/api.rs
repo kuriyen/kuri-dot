@@ -50,13 +50,14 @@ pub struct Look {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalendarView {
     pub id: CalendarId,
-    /// None for a dot's own, which is called after its owner.
+    /// None for a dot's own, which is called after its owner. Where someone
+    /// the asker is kept from named it, it is what the owner called it.
     pub name: Option<String>,
     pub owner: Dot,
     /// What the asker may do with it.
     pub level: Level,
     /// With whom it is shared; none unless the asker may change that, and
-    /// none in a list.
+    /// none in a list. Those the asker is kept from are left out.
     pub shared: Option<Sharing>,
 }
 
@@ -177,7 +178,7 @@ pub struct Brief {
     /// In minutes before it begins. Whoever shows it reminds of it.
     pub remind: Vec<u32>,
     pub repeats: bool,
-    /// How many are invited.
+    /// How many are invited, as [`EventView::guests`] says it.
     pub guests: u32,
     /// Whether the asker is, and what they answered.
     pub invited: bool,
@@ -246,7 +247,8 @@ pub struct EventView {
     /// all.
     pub apart: Vec<Date>,
     /// Those invited, in order, with what they answered: for the time asked
-    /// for, or for all.
+    /// for, or for all. Those the asker is kept from are left out, here and in
+    /// `event`, and then the asker may not change it.
     pub guests: Vec<Guest>,
     /// Whether the asker may change it.
     pub change: bool,

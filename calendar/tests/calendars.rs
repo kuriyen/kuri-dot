@@ -571,6 +571,204 @@ async fn nobody_is_brought_to_who_they_may_not_be_with() {
     assert_eq!(said(&home.on("bo", None, 1, 1).await), ["x 9"]);
 }
 
+/// Bo and kit are kept from one another, and ana from neither: a child and
+/// an agent, say, with ana's calendars between them. Each test goes both
+/// ways.
+const BOTH_WAYS: [(&str, &str); 2] = [("bo", "kit"), ("kit", "bo")];
+
+fn parted() -> Home {
+    let home = Home::new();
+    home.part("bo", "kit");
+    home
+}
+
+#[tokio::test]
+async fn nobody_invites_who_they_are_kept_from_on_anothers_calendar() {
+    for (one, other) in BOTH_WAYS {
+        let home = parted();
+        let ana = own("ana");
+        home.share("ana", &ana, with(one), Some(Level::Manage))
+            .await;
+        let ask = |name: &str, guests: &[&str]| add(&ana, name, event(what("x", 1, 9, 10), guests));
+        let invite = home.it.add(&dot(one), ask("e", &[other])).await;
+        assert_eq!(code(invite), Code::Unreachable);
+        let share = Share {
+            calendar: ana.clone(),
+            id: id("s"),
+            with: with(other),
+            level: Some(Level::Read),
+        };
+        assert_eq!(
+            code(home.it.share(&dot(one), share).await),
+            Code::Unreachable
+        );
+
+        // Nor does ana, to what one of them wrote, or wrote some of.
+        home.it.add(&dot(one), ask("e", &[])).await.unwrap();
+        home.add("ana", "f", event(what("y", 1, 11, 12), &[])).await;
+        let now = event(what("z", 1, 11, 12), &[]);
+        let to = change("ana", "c1", "f", &id("f"), To::All { now });
+        home.it.change(&dot(one), to).await.unwrap();
+        for (name, seen) in [("e", "e"), ("f", "c1")] {
+            let now = event(what("x", 1, 9, 10), &[other]);
+            let to = change("ana", &format!("{name}2"), name, &id(seen), To::All { now });
+            let brought = home.it.change(&dot("ana"), to).await;
+            assert_eq!(code(brought), Code::Unreachable, "{name}");
+        }
+        assert!(home.on(other, None, 1, 1).await.is_empty());
+
+        // Nor is what the other is invited to changed by the one: they see
+        // it, and not that the other is there.
+        home.add("ana", "g", event(what("w", 1, 14, 15), &["cy", other]))
+            .await;
+        let seen = home.get(one, "ana", "g").await.unwrap();
+        assert_eq!((seen.event.guests, seen.change), (vec![dot("cy")], false));
+        assert_eq!(seen.guests.len(), 1);
+        let day = [own("ana")];
+        let day = home.on(one, Some(&day), 1, 1).await;
+        let brief = day.last().unwrap().what.as_ref().unwrap();
+        assert_eq!((brief.guests, brief.change), (1, false));
+        let now = event(what("w", 1, 14, 15), &[]);
+        let to = change("ana", "g2", "g", &id("g"), To::All { now });
+        assert_eq!(code(home.it.change(&dot(one), to).await), Code::NotAllowed);
+        let off = cancel("ana", "g3", "g", &id("g"), Which::All {});
+        assert_eq!(code(home.it.cancel(&dot(one), off).await), Code::NotAllowed);
+        // For ana all is as it was.
+        let seen = home.get("ana", "ana", "g").await.unwrap();
+        assert_eq!((seen.guests.len(), seen.change), (2, true));
+    }
+}
+
+#[tokio::test]
+async fn what_one_wrote_is_not_shown_to_who_is_kept_from_them() {
+    for (one, other) in BOTH_WAYS {
+        let home = parted();
+        let make = Make {
+            id: id("family"),
+            name: "Family".into(),
+        };
+        let family = home.it.make(&dot("ana"), make).await.unwrap().id;
+        home.share("ana", &family, with(one), Some(Level::Manage))
+            .await;
+        // By name or as one of everyone, it comes to the same.
+        let all = match one {
+            "bo" => with(other),
+            _ => With::Everyone {},
+        };
+        home.share("ana", &family, all, Some(Level::Write)).await;
+        let day = std::slice::from_ref(&family);
+
+        let put = add(&family, "a", event(what("ana's", 1, 8, 9), &[]));
+        home.it.add(&dot("ana"), put).await.unwrap();
+        let mut its = daily(what("one's", 1, 9, 10), &[]);
+        its.what.notes = "between us".into();
+        home.it
+            .add(&dot(one), add(&family, "e", its.clone()))
+            .await
+            .unwrap();
+        let sees = async |by: &str| said(&home.on(by, Some(day), 1, 1).await);
+        assert_eq!(sees(other).await, ["ana's 8"]);
+        for by in ["ana", one] {
+            assert_eq!(sees(by).await, ["ana's 8", "one's 9"]);
+        }
+        let ask = || get(&family, "e", None);
+        let refused = home.it.get(&dot(other), ask()).await;
+        assert_eq!(code(refused), Code::NotFound);
+
+        // Whoever puts it otherwise leaves some of it as it was: all of it
+        // is still kept from them, and what is split off it.
+        let to = |by: &str, name: &str, seen: &str, to: To| {
+            let mut ask = change("ana", name, "e", &id(seen), to);
+            ask.calendar = family.clone();
+            let by = dot(by);
+            let home = &home;
+            async move { home.it.change(&by, ask).await }
+        };
+        its.what.title = "ana's now".into();
+        let now = its.clone();
+        to("ana", "c1", "e", To::All { now }).await.unwrap();
+        let mut now = its.clone();
+        now.what = what("split", 2, 9, 10);
+        now.what.notes = "between us".into();
+        let from = To::From { on: june(2), now };
+        to("ana", "c2", "c1", from).await.unwrap();
+        assert_eq!(sees(other).await, ["ana's 8"]);
+        assert!(home.on(other, Some(day), 2, 2).await.is_empty());
+        assert_eq!(said(&home.on("ana", Some(day), 2, 2).await), ["split 33"]);
+        // It cannot be changed by who does not see it.
+        let now = its.clone();
+        let blind = to(other, "c3", "c2", To::All { now }).await;
+        assert_eq!(code(blind), Code::NotFound);
+
+        // One time of ana's that the one changed takes ana's with it.
+        let when = what("ana's", 1, 8, 9);
+        let put = add(&family, "d", daily(when, &[]));
+        home.it.add(&dot("ana"), put).await.unwrap();
+        assert_eq!(sees(other).await.len(), 2);
+        let mut once = change(
+            "ana",
+            "d1",
+            "d",
+            &id("d"),
+            To::One {
+                on: june(1),
+                now: what("one's again", 1, 8, 9),
+            },
+        );
+        once.calendar = family.clone();
+        home.it.change(&dot(one), once).await.unwrap();
+        assert_eq!(sees(other).await, ["ana's 8"]);
+
+        // What the calendar is called is something written, too.
+        let name = Name {
+            calendar: family.clone(),
+            id: id("n"),
+            name: "hello there".into(),
+        };
+        home.it.name(&dot(one), name).await.unwrap();
+        let look = async |by: &str| {
+            let calendar = family.clone();
+            home.it.look(&dot(by), Look { calendar }).await.unwrap()
+        };
+        assert_eq!(look("ana").await.name.unwrap(), "hello there");
+        assert_eq!(look(other).await.name.unwrap(), "Family");
+        // Who manages it is not told of the other.
+        let shared = look(one).await.shared.unwrap().dots;
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0].dot, dot(one));
+    }
+}
+
+#[tokio::test]
+async fn an_invitation_on_anothers_calendar_says_when_and_not_what() {
+    for (one, other) in BOTH_WAYS {
+        let home = parted();
+        home.share("ana", &own("ana"), With::Everyone {}, Some(Level::Read))
+            .await;
+        home.add(one, "e", event(what("ours", 1, 9, 10), &["ana"]))
+            .await;
+        let day = [own("ana")];
+        for by in ["cy", "ana"] {
+            assert_eq!(said(&home.on(by, Some(&day), 1, 1).await), ["ours 9"]);
+        }
+        let seen = home.on(other, Some(&day), 1, 1).await;
+        assert_eq!(said(&seen), ["busy 9"]);
+        assert_eq!(seen[0].on, own("ana"));
+        assert_eq!(home.busy(other, "ana").await.unwrap(), [(9, 10, false)]);
+        assert_eq!(code(home.get(other, one, "e").await), Code::NotFound);
+        assert_eq!(home.get("cy", one, "e").await.unwrap().by, dot(one));
+
+        // As what they put there themselves does.
+        home.share("ana", &own("ana"), with(one), Some(Level::Write))
+            .await;
+        let there = add(&own("ana"), "f", event(what("there", 1, 11, 12), &[]));
+        home.it.add(&dot(one), there).await.unwrap();
+        let seen = home.on(other, Some(&day), 1, 1).await;
+        assert_eq!(said(&seen), ["busy 9", "busy 11"]);
+        assert_eq!(code(home.get(other, "ana", "f").await), Code::NotFound);
+    }
+}
+
 #[tokio::test]
 async fn an_event_is_changed_at_some_of_its_times() {
     let home = Home::new();
