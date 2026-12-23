@@ -401,12 +401,19 @@ impl Calendars {
     /// many events there were.
     ///
     /// Not for a dot to ask: the host does, once `from` is gone, and says
-    /// who takes over. Each calendar is written to by itself: if one fails,
-    /// what was handed over is, and to ask again hands over the rest.
+    /// who takes over; while `from` is there it is refused. Each calendar is
+    /// written to by itself, and one that fails does not keep the others from
+    /// it: then the answer is why, what could be handed over is, and
+    /// [`Calendars::held`] says how much is left, for which to ask again.
     pub async fn hand_over(&self, id: Id, from: &Dot, to: &Dot, on: Date) -> Result<usize, Fault> {
         if from == to {
             let why = "someone takes over from someone else";
             return Err(Fault::new(Code::BadRequest, why));
+        }
+        let gone = self.directory.gone(std::slice::from_ref(from)).await;
+        if gone.map_err(storage)?.is_empty() {
+            let why = format!("{from} is there, and what they called is theirs");
+            return Err(Fault::new(Code::NotAllowed, why));
         }
         self.follow().await?;
         let held = self.folded().held(from, on);
@@ -423,13 +430,18 @@ impl Calendars {
         }
         let (from, to) = (from.clone(), to.clone());
         let entry = self.entry(id, &to.clone(), Fact::HandedOver { from, to, on });
-        let mut many = 0;
+        let (mut many, mut failed) = (0, None);
         for (calendar, events, _) in held {
-            self.append(&calendar, &entry).await?;
-            self.settled(&calendar, &entry).await?;
-            many += events;
+            let done = async {
+                self.append(&calendar, &entry).await?;
+                self.settled(&calendar, &entry).await
+            };
+            match done.await {
+                Ok(()) => many += events,
+                Err(fault) => failed = failed.or(Some(fault)),
+            }
         }
-        Ok(many)
+        failed.map_or(Ok(many), Err)
     }
 
     /// Writes `fact` and answers with the event as it is then.

@@ -195,7 +195,7 @@ impl Calendar {
         // What was taken over is not the owner's to do away with.
         let taken = |id: &Id| self.events.get(id).and_then(|kept| kept.taken.as_ref());
         let of = entry.fact.event().and_then(taken);
-        if self.deleted && of.is_none() {
+        if self.deleted && of.is_none() && !matches!(entry.fact, Fact::HandedOver { .. }) {
             return no(Code::NotFound, "no such calendar");
         }
         match &entry.fact {
@@ -429,7 +429,9 @@ impl Calendar {
                 let ids: Vec<Id> = self.held(from, *on).map(|kept| kept.id.clone()).collect();
                 for id in ids {
                     let kept = self.events.get_mut(&id).expect("it is held");
-                    kept.taken = (*to != self.owner).then(|| to.clone());
+                    // On a calendar that is no more, it is nobody's but by
+                    // name.
+                    kept.taken = (self.deleted || *to != self.owner).then(|| to.clone());
                     // Who was invited to it organises it now.
                     kept.event.guests.retain(|dot| dot != to);
                     kept.answers.remove(to);

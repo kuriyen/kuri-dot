@@ -1308,18 +1308,17 @@ async fn what_was_taken_over_is_handed_on() {
     assert_eq!(daily.event.guests, [dot("cy")]);
     let brief = home.on("bo", None, 11, 11).await.remove(0).what.unwrap();
     assert_eq!((brief.invited, brief.answer), (false, None));
-    // To take over from oneself, or as one who is not there, is nothing.
-    assert_eq!(
-        code(home.hand_over("x", "bo", "bo").await),
-        Code::BadRequest
-    );
-    assert_eq!(
-        code(home.hand_over("x", "bo", "nobody").await),
-        Code::Unreachable
-    );
+    // Nobody takes over from one who is there.
+    let from_bo = home.hand_over("x", "bo", "di").await;
+    assert_eq!(code(from_bo), Code::NotAllowed);
 
     // Ana is back, and it is not hers to see or to change.
     home.go(&["bo"], true);
+    // To take over from oneself, or as one who is not there, is nothing.
+    let from_bo = home.hand_over("x", "bo", "bo").await;
+    assert_eq!(code(from_bo), Code::BadRequest);
+    let from_bo = home.hand_over("x", "bo", "nobody").await;
+    assert_eq!(code(from_bo), Code::Unreachable);
     assert_eq!(said(&home.on("ana", None, 9, 11).await), ["past 206"]);
     assert_eq!(code(home.get("ana", "ana", "daily").await), Code::NotFound);
     assert!(home.get("cy", "ana", "daily").await.unwrap().left);
@@ -1355,11 +1354,26 @@ async fn what_was_taken_over_outlives_the_calendar_it_was_on() {
     };
     home.it.delete(&dot("ana"), gone).await.unwrap();
     assert_eq!(said(&home.on("bo", None, 12, 12).await), ["meet 273"]);
+    // Di called one too, and is gone in turn. Both go on: to Cy, and to Ana,
+    // whose the calendar was, and to Di again.
+    let ask = add(&own("di"), "too", event(what("too", 12, 10, 11), &["bo"]));
+    home.it.add(&dot("di"), ask).await.unwrap();
+    for (name, from, to) in [("i", "di", "cy"), ("j", "cy", "ana"), ("k", "ana", "di")] {
+        home.go(&[from], true);
+        assert_eq!(home.hand_over(name, from, to).await.unwrap(), 2);
+        assert_eq!(home.it.held(&dot(from), june(10)).await.unwrap(), 0);
+        let on = home.on(to, None, 12, 12).await;
+        assert_eq!(said(&on), ["meet 273", "too 274"]);
+        assert!(on.iter().all(|t| t.what.as_ref().unwrap().change));
+        let (bo, other) = (dot("bo"), home.another());
+        let on = other.between(&bo, between(None, 12, 12)).await;
+        assert_eq!(on.unwrap().times.len(), 2);
+    }
     let meet = home.it.get(&dot("di"), get(&team, "meet", None)).await;
     let ask = Cancel {
         calendar: team,
         ..cancel("ana", "off", "meet", &meet.unwrap().version, Which::All {})
     };
     home.it.cancel(&dot("di"), ask).await.unwrap();
-    assert!(home.on("bo", None, 12, 12).await.is_empty());
+    assert_eq!(said(&home.on("bo", None, 12, 12).await), ["too 274"]);
 }

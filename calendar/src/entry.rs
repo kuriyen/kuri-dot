@@ -118,6 +118,8 @@ pub enum Fact {
     /// Of the events here that `from` organises, those that others are
     /// invited to and that have a time ending on the date `on` or later are
     /// `to`'s to organise from now on. The host says so, once `from` is gone.
+    /// Nothing in it shows that: it is believed because only the host writes
+    /// one. A host that takes entries from elsewhere takes none of these.
     HandedOver { from: Dot, to: Dot, on: Date },
 }
 
