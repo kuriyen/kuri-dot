@@ -242,7 +242,8 @@ pub struct ConversationView {
     /// In Unix milliseconds, as every time here.
     pub made_at: u64,
     pub last: Option<MessageView>,
-    /// How many messages of others' the asker has not read.
+    /// How many messages of others' the asker has not read, and at the most
+    /// [`MAX_UNREAD`](crate::conversation::MAX_UNREAD): that many or more.
     pub unread: u64,
     /// Where the conversation is now: give it to [`Changes`] for what is new
     /// in it after this. The same as before means that no message is.

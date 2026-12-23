@@ -198,7 +198,7 @@ impl Chat {
         self.follow().await?;
         let written = {
             let folded = self.folded();
-            folded.conversation(me, id)?.written(&ask.id).cloned()
+            folded.conversation(me, id)?.written(&ask.id)
         };
         // Sent again, perhaps by one who left by it and sees nothing here
         // any more. What the host said of the others then is not compared:
@@ -375,7 +375,7 @@ impl Chat {
         let message = folded
             .conversation(me, &ask.conversation)?
             .message(me, &ask.message)?;
-        if message.files.iter().any(|one| one.file == ask.file) {
+        if message.rest().files.iter().any(|one| one.file == ask.file) {
             return Ok(());
         }
         Err(Fault::new(
@@ -783,7 +783,7 @@ impl Chat {
         let written = {
             let folded = self.folded();
             let conversation = folded.conversation(&entry.by, id)?;
-            conversation.written(&entry.id).cloned()
+            conversation.written(&entry.id)
         };
         let Some(Written { number, refused }) = written else {
             return Err(Fault::new(
@@ -947,7 +947,8 @@ fn wordless(
     id: &ConversationId,
     message: &Message,
 ) -> Wordless {
-    let reactions = message.reactions.iter().map(|r| ReactionView {
+    let rest = message.rest();
+    let reactions = rest.reactions.iter().map(|r| ReactionView {
         emoji: r.emoji.clone(),
         count: r.by.len() as u64,
         mine: r.by.contains(me),
@@ -960,11 +961,11 @@ fn wordless(
             by: message.by.clone(),
             at: message.at,
             blocks: Vec::new(),
-            mentions: message.mentions.clone(),
+            mentions: rest.mentions.clone(),
             reply_to: conversation.answers(me, message).cloned(),
             thread: conversation.thread(me, message).cloned(),
-            edits: message.edits,
-            edited_at: message.edited_at,
+            edits: rest.edits,
+            edited_at: rest.edited_at,
             recalled: message.recalled(),
             reactions: reactions.collect(),
         },

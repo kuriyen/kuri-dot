@@ -1,6 +1,6 @@
 //! A conversation's rules, through what its log makes of it.
 
-use kuri_dot_chat::conversation::{MAX_EDITS, MAX_MEMBERS, MAX_REACTIONS};
+use kuri_dot_chat::conversation::{MAX_EDITS, MAX_MEMBERS, MAX_REACTIONS, MAX_UNREAD};
 use kuri_dot_chat::{Block, Code, Conversation, Dot, Entry, Fact, Fault, MessageId, Page};
 
 fn dot(s: &str) -> Dot {
@@ -349,9 +349,9 @@ fn only_its_writer_edits_a_message_and_so_often() {
     let message = log.folded.message(&ana, &id("m1")).unwrap();
     assert_eq!(message.number, first, "it stays where it was said");
     assert_eq!(message.words, Some(last));
-    assert_eq!(message.edits, MAX_EDITS);
-    assert_eq!(message.edited_at, Some(last));
-    assert_eq!(message.mentions.dots, [dot("bo")]);
+    assert_eq!(message.rest().edits, MAX_EDITS);
+    assert_eq!(message.rest().edited_at, Some(last));
+    assert_eq!(message.rest().mentions.dots, [dot("bo")]);
 }
 
 #[test]
@@ -364,7 +364,7 @@ fn a_recall_leaves_the_message_and_takes_its_words() {
 
     let message = log.folded.message(&dot("bo"), &id("m1")).unwrap();
     assert!(message.recalled());
-    assert!(message.mentions.dots.is_empty());
+    assert!(message.rest().mentions.dots.is_empty());
     assert_eq!(log.all("bo"), ["m1"]);
     assert_eq!(log.folded.unread(&dot("bo"), 0).unwrap(), 0);
     assert_eq!(log.refused("c2", "ana", recalled("m1")), Code::Recalled);
@@ -377,7 +377,7 @@ fn a_reaction_is_there_once_until_it_is_taken_back() {
     log.say("m", "ana");
     let reactions = |log: &Log| -> Vec<(String, Vec<Dot>)> {
         let message = log.folded.message(&dot("bo"), &id("m")).unwrap();
-        let of = message.reactions.iter();
+        let of = message.rest().reactions.iter();
         of.map(|r| (r.emoji.clone(), r.by.clone())).collect()
     };
     // Two servers may both write the same one: the second changes nothing.
@@ -505,6 +505,24 @@ fn unread_is_what_others_said_since() {
     assert_eq!(unread("ana", 0), 1);
     assert_eq!(unread("bo", u64::MAX), 0);
     assert_eq!(log.folded.last(&dot("bo")).unwrap().unwrap().id, id("m3"));
+}
+
+#[test]
+fn unread_is_counted_so_far() {
+    let mut log = Log::group("ana", &["bo", "cy"]);
+    let first = log.say("m0", "ana");
+    for n in 1..=MAX_UNREAD {
+        log.say(&format!("m{n}"), "ana");
+    }
+    let unread = |log: &Log, read| log.folded.unread(&dot("bo"), read).unwrap();
+    assert_eq!(unread(&log, 0), MAX_UNREAD);
+    assert_eq!(unread(&log, first), MAX_UNREAD);
+    assert_eq!(unread(&log, first + 1), MAX_UNREAD - 1);
+    // What does not count makes room for what does.
+    log.append("back", "ana", recalled("m1")).unwrap();
+    assert_eq!(unread(&log, first), MAX_UNREAD - 1);
+    assert_eq!(unread(&log, 0), MAX_UNREAD);
+    assert_eq!(unread(&log, u64::MAX), 0);
 }
 
 #[test]

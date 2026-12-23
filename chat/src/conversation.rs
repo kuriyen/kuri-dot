@@ -18,8 +18,7 @@
 //!   back. A recall takes a message's reactions with its words, and its
 //!   files.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Bound;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::blocks::{self, Block, Bytes, Mentions};
 use crate::entry::{Entry, Fact};
@@ -35,6 +34,9 @@ pub const MAX_EDITS: u32 = 20;
 /// How many different reactions one message may have.
 pub const MAX_REACTIONS: usize = 20;
 
+/// The most messages that are counted as unread: this many, or more.
+pub const MAX_UNREAD: usize = 1000;
+
 /// The longest name of a group, and the longest description, in characters.
 pub const MAX_NAME: usize = 100;
 pub const MAX_DESCRIPTION: usize = 1000;
@@ -48,13 +50,15 @@ pub struct Conversation {
     made_at: u64,
     /// Who is in it, each with the first number they see.
     members: BTreeMap<Dot, u64>,
-    messages: BTreeMap<MessageId, Message>,
-    /// The messages in the log's order.
-    order: BTreeMap<u64, MessageId>,
+    /// In the log's order, so by number. There may be a great many, and all
+    /// are held: hence what most have nothing of is in [`Rest`].
+    messages: Vec<Message>,
     /// Each thread's messages in the log's order, its root among them.
     threads: BTreeMap<MessageId, BTreeSet<u64>>,
-    /// Every entry of the log by its writer's name for it.
-    written: BTreeMap<MessageId, Written>,
+    /// The number of every entry of the log, by its writer's name for it.
+    written: HashMap<MessageId, u64>,
+    /// Why those that were left out were, by number.
+    refused: BTreeMap<u64, Fault>,
     newest: u64,
 }
 
@@ -85,18 +89,37 @@ pub struct Message {
     /// The thread it is in: the id of the message at the root of its tree.
     /// `None` for a message that answers nothing.
     pub thread: Option<MessageId>,
-    pub mentions: Mentions,
-    /// The files it has now.
-    pub files: BTreeSet<Bytes>,
     /// The number of the entry that holds its words now, its own or its
     /// last edit's; `None` once it is recalled.
     pub words: Option<u64>,
+    /// None for a message that has nothing of it.
+    rest: Option<Box<Rest>>,
+}
+
+/// What few messages have.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rest {
+    pub mentions: Mentions,
+    /// The files it has now.
+    pub files: BTreeSet<Bytes>,
     pub edits: u32,
     /// When it was last edited.
     pub edited_at: Option<u64>,
     /// In the order they were first used, none without a dot.
     pub reactions: Vec<Reaction>,
 }
+
+/// What a message has that has nothing of it.
+static NOTHING: Rest = Rest {
+    mentions: Mentions {
+        dots: Vec::new(),
+        all: false,
+    },
+    files: BTreeSet::new(),
+    edits: 0,
+    edited_at: None,
+    reactions: Vec::new(),
+};
 
 /// Who reacted to a message with one emoji.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,15 +134,28 @@ impl Message {
         self.words.is_none()
     }
 
+    /// What it has besides that few messages have.
+    pub fn rest(&self) -> &Rest {
+        self.rest.as_deref().unwrap_or(&NOTHING)
+    }
+
+    /// Changes that.
+    fn with_rest(&mut self, change: impl FnOnce(&mut Rest)) {
+        let mut rest = self.rest.take().unwrap_or_default();
+        change(&mut rest);
+        self.rest = (*rest != NOTHING).then_some(rest);
+    }
+
     /// Whether `dot` reacts to it with `emoji`.
     pub fn reacts(&self, dot: &Dot, emoji: &str) -> bool {
-        self.reactions
+        self.rest()
+            .reactions
             .iter()
             .any(|r| r.emoji == emoji && r.by.contains(dot))
     }
 }
 
-impl Message {
+impl Rest {
     fn react(&mut self, dot: &Dot, emoji: &str, on: bool) {
         let there = self.reactions.iter().position(|r| r.emoji == emoji);
         match (there, on) {
@@ -187,16 +223,10 @@ impl Conversation {
             made_by: entry.by.clone(),
             made_at: entry.at,
             members,
-            messages: BTreeMap::new(),
-            order: BTreeMap::new(),
+            messages: Vec::new(),
             threads: BTreeMap::new(),
-            written: BTreeMap::from([(
-                entry.id.clone(),
-                Written {
-                    number,
-                    refused: None,
-                },
-            )]),
+            written: HashMap::from([(entry.id.clone(), number)]),
+            refused: BTreeMap::new(),
             newest: number,
         })
     }
@@ -242,7 +272,7 @@ impl Conversation {
                 Ok(())
             }
             Fact::Said { blocks, reply_to } => {
-                if self.messages.contains_key(&entry.id) {
+                if self.named(&entry.id).is_some() {
                     return Err(Fault::new(
                         Code::Conflict,
                         format!("{} is a message already", entry.id),
@@ -255,7 +285,7 @@ impl Conversation {
             }
             Fact::Edited { message, blocks } => {
                 let message = self.own(&entry.by, since, message)?;
-                if message.edits >= MAX_EDITS {
+                if message.rest().edits >= MAX_EDITS {
                     return Err(Fault::new(
                         Code::TooManyEdits,
                         format!("{} was edited {MAX_EDITS} times", message.id),
@@ -270,8 +300,9 @@ impl Conversation {
                     return Err(recalled(&message.id));
                 }
                 blocks::check_emoji(emoji)?;
-                let new = *on && !message.reactions.iter().any(|r| r.emoji == *emoji);
-                if new && message.reactions.len() >= MAX_REACTIONS {
+                let reactions = &message.rest().reactions;
+                let new = *on && !reactions.iter().any(|r| r.emoji == *emoji);
+                if new && reactions.len() >= MAX_REACTIONS {
                     return Err(Fault::new(
                         Code::TooManyReactions,
                         format!("{} has {MAX_REACTIONS} different ones", message.id),
@@ -289,13 +320,11 @@ impl Conversation {
         debug_assert!(number > self.newest);
         self.newest = number;
         let checked = self.check(entry);
-        self.written.insert(
-            entry.id.clone(),
-            Written {
-                number,
-                refused: checked.as_ref().err().cloned(),
-            },
-        );
+        // A log has one entry of a name. Were there two, it is the first's.
+        self.written.entry(entry.id.clone()).or_insert(number);
+        if let Err(fault) = &checked {
+            self.refused.insert(number, fault.clone());
+        }
         checked?;
         match &entry.fact {
             Fact::Direct { .. } | Fact::Group { .. } => {
@@ -312,56 +341,61 @@ impl Conversation {
                 }
             }
             Fact::Said { blocks, reply_to } => {
-                let thread = reply_to.as_ref().map(|to| {
-                    let to = &self.messages[to];
-                    to.thread.as_ref().unwrap_or(&to.id).clone()
+                let root = reply_to.as_ref().map(|to| {
+                    let to = self.named(to).expect("checked");
+                    match &to.thread {
+                        Some(root) => self.named(root).expect("a thread has its root"),
+                        None => to,
+                    }
                 });
-                if let Some(root) = &thread {
-                    let first = self.messages[root].number;
+                let root = root.map(|root| (root.id.clone(), root.number));
+                if let Some((root, first)) = &root {
                     self.threads
                         .entry(root.clone())
-                        .or_insert_with(|| BTreeSet::from([first]))
+                        .or_insert_with(|| BTreeSet::from([*first]))
                         .insert(number);
                 }
-                self.order.insert(number, entry.id.clone());
-                // The very same one for all they say, which is kept once.
+                // The very same ones for all they say, which are kept once.
                 let (by, _) = self.members.get_key_value(&entry.by).expect("checked");
-                self.messages.insert(
-                    entry.id.clone(),
-                    Message {
-                        id: entry.id.clone(),
-                        number,
-                        by: by.clone(),
-                        at: entry.at,
-                        reply_to: reply_to.clone(),
-                        thread,
-                        mentions: Mentions::of(blocks),
-                        files: blocks::files(blocks),
-                        words: Some(number),
-                        edits: 0,
-                        edited_at: None,
-                        reactions: Vec::new(),
-                    },
-                );
+                let (id, _) = self.written.get_key_value(&entry.id).expect("just put");
+                let mut message = Message {
+                    id: id.clone(),
+                    number,
+                    by: by.clone(),
+                    at: entry.at,
+                    reply_to: reply_to.clone(),
+                    thread: root.map(|(id, _)| id),
+                    words: Some(number),
+                    rest: None,
+                };
+                message.with_rest(|rest| {
+                    rest.mentions = Mentions::of(blocks);
+                    rest.files = blocks::files(blocks);
+                });
+                self.messages.push(message);
             }
             Fact::Edited { message, blocks } => {
-                let message = self.messages.get_mut(message).expect("checked");
+                let message = self.named_mut(message).expect("checked");
                 message.words = Some(number);
-                message.mentions = Mentions::of(blocks);
-                message.files = blocks::files(blocks);
-                message.edits += 1;
-                message.edited_at = Some(entry.at);
+                message.with_rest(|rest| {
+                    rest.mentions = Mentions::of(blocks);
+                    rest.files = blocks::files(blocks);
+                    rest.edits += 1;
+                    rest.edited_at = Some(entry.at);
+                });
             }
             Fact::Recalled { message } => {
-                let message = self.messages.get_mut(message).expect("checked");
+                let message = self.named_mut(message).expect("checked");
                 message.words = None;
-                message.mentions = Mentions::default();
-                message.files = BTreeSet::new();
-                message.reactions = Vec::new();
+                message.with_rest(|rest| {
+                    rest.mentions = Mentions::default();
+                    rest.files = BTreeSet::new();
+                    rest.reactions = Vec::new();
+                });
             }
             Fact::Reacted { message, emoji, on } => {
-                let message = self.messages.get_mut(message).expect("checked");
-                message.react(&entry.by, emoji, *on);
+                let message = self.named_mut(message).expect("checked");
+                message.with_rest(|rest| rest.react(&entry.by, emoji, *on));
             }
         }
         Ok(())
@@ -402,8 +436,35 @@ impl Conversation {
     }
 
     /// What became of the entry its writer named `id`, if there is one.
-    pub fn written(&self, id: &MessageId) -> Option<&Written> {
-        self.written.get(id)
+    pub fn written(&self, id: &MessageId) -> Option<Written> {
+        let number = *self.written.get(id)?;
+        Some(Written {
+            number,
+            refused: self.refused.get(&number).cloned(),
+        })
+    }
+
+    /// Where the message numbered `number` is, or the first after it.
+    fn at(&self, number: u64) -> usize {
+        self.messages.partition_point(|m| m.number < number)
+    }
+
+    /// The message `number` is the number of.
+    fn numbered(&self, number: u64) -> Option<&Message> {
+        self.messages
+            .get(self.at(number))
+            .filter(|m| m.number == number)
+    }
+
+    /// The message of that name, whoever sees it.
+    fn named(&self, id: &MessageId) -> Option<&Message> {
+        self.numbered(*self.written.get(id)?)
+    }
+
+    fn named_mut(&mut self, id: &MessageId) -> Option<&mut Message> {
+        let number = *self.written.get(id)?;
+        let at = self.at(number);
+        self.messages.get_mut(at).filter(|m| m.number == number)
     }
 
     /// Whether `reader` sees what the log holds under `number`.
@@ -420,7 +481,7 @@ impl Conversation {
 
     /// The files of every message as it is now.
     pub fn files(&self) -> impl Iterator<Item = &Bytes> {
-        self.messages.values().flat_map(|message| &message.files)
+        self.messages.iter().flat_map(|m| &m.rest().files)
     }
 
     /// The last message `reader` sees, which is when it was last active.
@@ -438,34 +499,39 @@ impl Conversation {
         limit: usize,
     ) -> Result<Vec<&Message>, Fault> {
         let since = self.since(reader)?;
+        // From one number on, and up to another that is left out.
         let (from, to) = match page {
-            Page::Newest => (Bound::Included(since), Bound::Unbounded),
-            // At `since` or below there is nothing left to see; a range that
-            // ends before it begins is not one `BTreeMap` takes.
-            Page::Before(number) if number <= since => return Ok(Vec::new()),
-            Page::Before(number) => (Bound::Included(since), Bound::Excluded(number)),
-            Page::After(number) if number >= since => (Bound::Excluded(number), Bound::Unbounded),
-            Page::After(_) => (Bound::Included(since), Bound::Unbounded),
+            Page::Newest => (since, u64::MAX),
+            Page::Before(number) => (since, number),
+            Page::After(number) => (since.max(number.saturating_add(1)), u64::MAX),
         };
-        let numbers: Box<dyn DoubleEndedIterator<Item = u64>> = match thread {
-            None => Box::new(self.order.range((from, to)).map(|(&number, _)| number)),
-            Some(id) => {
-                let message = self.seen(since, id)?;
-                match self.threads.get(message.thread.as_ref().unwrap_or(id)) {
-                    Some(numbers) => Box::new(numbers.range((from, to)).copied()),
-                    None => return Ok(Vec::new()),
-                }
-            }
+        if from >= to {
+            return Ok(Vec::new());
+        }
+        let onward = matches!(page, Page::After(_));
+        let Some(id) = thread else {
+            let found = &self.messages[self.at(from)..self.at(to)];
+            let found = match found.len().saturating_sub(limit) {
+                0 => found,
+                _ if onward => &found[..limit],
+                over => &found[over..],
+            };
+            return Ok(found.iter().collect());
         };
-        let mut numbers: Vec<u64> = match page {
-            Page::After(_) => numbers.take(limit).collect(),
-            Page::Newest | Page::Before(_) => numbers.rev().take(limit).collect(),
+        let message = self.seen(since, id)?;
+        let Some(numbers) = self.threads.get(message.thread.as_ref().unwrap_or(id)) else {
+            return Ok(Vec::new());
         };
-        numbers.sort_unstable();
-        Ok(numbers
-            .into_iter()
-            .map(|number| &self.messages[&self.order[&number]])
-            .collect())
+        let numbers = numbers.range(from..to).copied();
+        let numbers: Vec<u64> = if onward {
+            numbers.take(limit).collect()
+        } else {
+            let mut last: Vec<u64> = numbers.rev().take(limit).collect();
+            last.reverse();
+            last
+        };
+        let there = |number| self.numbered(number).expect("a thread is of messages");
+        Ok(numbers.into_iter().map(there).collect())
     }
 
     /// What `message` answers, if `reader` sees that.
@@ -481,19 +547,19 @@ impl Conversation {
         let since = self.members.get(reader)?;
         let numbers = &self.threads[message.thread.as_ref()?];
         let first = numbers.range(since..).next()?;
-        (*first != message.number).then(|| &self.order[first])
+        let first = self.numbered(*first).expect("a thread is of messages");
+        (first.number != message.number).then_some(&first.id)
     }
 
     /// How many messages after `read` `reader` has yet to see: others', and
-    /// not those taken back.
+    /// not those taken back. At most [`MAX_UNREAD`]: everyone who follows
+    /// has it counted at every message, however long nobody has read.
     pub fn unread(&self, reader: &Dot, read: u64) -> Result<usize, Fault> {
         let since = self.since(reader)?;
-        Ok(self
-            .order
-            .range(since.max(read.saturating_add(1))..)
-            .map(|(_, id)| &self.messages[id])
-            .filter(|message| message.by != *reader && !message.recalled())
-            .count())
+        let after = self.at(since.max(read.saturating_add(1)));
+        let messages = self.messages[after..].iter();
+        let unread = messages.filter(|m| m.by != *reader && !m.recalled());
+        Ok(unread.take(MAX_UNREAD).count())
     }
 
     /// The first number `dot` sees; not found if they are not in here.
@@ -506,8 +572,7 @@ impl Conversation {
 
     /// The message, if someone who sees from `since` on sees it.
     fn seen(&self, since: u64, id: &MessageId) -> Result<&Message, Fault> {
-        self.messages
-            .get(id)
+        self.named(id)
             .filter(|message| message.number >= since)
             .ok_or_else(|| Fault::new(Code::NotFound, format!("no message {id}")))
     }
