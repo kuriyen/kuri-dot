@@ -118,6 +118,11 @@ impl Note {
         if !self.has(by) {
             return no(Code::NotFound, "no such note");
         }
+        // A log has one entry of a name, whatever it says: a version is one's
+        // name.
+        if self.written.contains_key(&entry.id) {
+            return no(Code::Conflict, format!("{} was used already", entry.id));
+        }
         let owns = *by == self.owner;
         match &entry.fact {
             Fact::Made { .. } => no(Code::Conflict, "the note has begun already"),
@@ -193,13 +198,11 @@ impl Note {
         debug_assert!(number > self.newest);
         self.newest = number;
         let checked = self.check(entry);
-        self.written.insert(
-            entry.id.clone(),
-            Written {
-                number,
-                refused: checked.as_ref().err().cloned(),
-            },
-        );
+        // A second of the name was refused: the name is the first's.
+        let refused = checked.as_ref().err().cloned();
+        self.written
+            .entry(entry.id.clone())
+            .or_insert(Written { number, refused });
         checked?;
         if self.say(entry) {
             self.hands.insert(entry.by.clone());

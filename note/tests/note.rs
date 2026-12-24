@@ -414,3 +414,29 @@ fn entries_are_written_as_they_always_were() {
         assert_eq!(serde_json::from_str::<Entry>(&json).unwrap(), entry);
     }
 }
+
+#[test]
+fn a_name_is_one_entrys() {
+    let mut told = text("one");
+    let wrote = |name: &str, by: &str, seen: &str, text: &str| Entry {
+        id: id(name),
+        by: dot(by),
+        at: 9,
+        fact: Fact::Wrote {
+            seen: id(seen),
+            text: text.into(),
+        },
+    };
+    told.note.apply(2, &wrote("w", "ana", "e1", "two")).unwrap();
+    // Not the first's again, nor another's.
+    for (number, name) in [(3, "w"), (4, "e1")] {
+        let again = told.note.apply(number, &wrote(name, "ana", "w", "three"));
+        assert_eq!(again.unwrap_err().code, Code::Conflict);
+    }
+    let Body::Text(words) = told.note.body() else {
+        panic!("no text")
+    };
+    assert_eq!((words.text.as_str(), &words.version), ("two", &id("w")));
+    let first = told.note.written(&id("w")).unwrap();
+    assert_eq!((first.number, &first.refused), (2, &None));
+}

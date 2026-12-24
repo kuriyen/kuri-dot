@@ -291,7 +291,8 @@ does: its contract (`note/src/api.rs`) and its rules (`note/src/note.rs`).
   characters. Everyone may make up to 2,000 notes.
 - The log keeps what a note said before, and a deleted one; no answer shows
   them. An app that saves while someone writes does so when they pause and
-  not at every letter: each time, all of the text is kept.
+  not at every letter: each time, all of the text is kept. A page of 5 KB saved
+  twenty times a day comes to 36 MB in a year.
 
 | Method | What it does |
 |---|---|
