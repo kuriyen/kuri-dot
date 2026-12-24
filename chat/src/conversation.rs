@@ -459,7 +459,7 @@ impl Conversation {
     }
 
     /// The message of that name, whoever sees it.
-    fn named(&self, id: &MessageId) -> Option<&Message> {
+    pub(crate) fn named(&self, id: &MessageId) -> Option<&Message> {
         self.numbered(*self.written.get(id)?)
     }
 
@@ -565,7 +565,7 @@ impl Conversation {
     }
 
     /// The first number `dot` sees; not found if they are not in here.
-    fn since(&self, dot: &Dot) -> Result<u64, Fault> {
+    pub(crate) fn since(&self, dot: &Dot) -> Result<u64, Fault> {
         self.members
             .get(dot)
             .copied()

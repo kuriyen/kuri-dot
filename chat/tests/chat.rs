@@ -8,7 +8,7 @@ use kuri_dot_chat::api::{
     Kind, List, MessageView, Messages, React, Read, Recall, Remove, Say, Upload,
 };
 use kuri_dot_chat::blocks::{Bytes, MAX_FILE, Picture};
-use kuri_dot_chat::chat::{Apart, MAX_ANSWER, MAX_NAMED, MAX_PAGE};
+use kuri_dot_chat::chat::{Apart, MAX_ANSWER, MAX_NAMED, MAX_PAGE, conversation_of};
 use kuri_dot_chat::files;
 use kuri_dot_chat::store::{self, Answer, Change, Memory, Row, Store, StoreError};
 use kuri_dot_chat::{Block, Chat, Code, ConversationId, Directory, Dot, Fault, MessageId};
@@ -895,6 +895,86 @@ async fn someone_who_joins_is_told_of_it() {
         names(&changes(&home.chat, "ana", &g, &zero).await.messages),
         ["before", "after"]
     );
+}
+
+/// What a host makes an index of: every message as it is now, and who sees
+/// which.
+#[tokio::test]
+async fn a_host_is_told_of_every_message_and_finds_only_what_a_dot_sees() {
+    let home = Home::new();
+    let (ana, bo) = (dot("ana"), dot("bo"));
+    let g = home.group("ana", &[]).await;
+    for name in ["old", "gone", "own"] {
+        home.say(&g, "ana", name).await;
+    }
+    let (chat, zero) = (&home.chat, 0);
+    chat.edit(&ana, edit(&g, "e", "own", "new")).await.unwrap();
+    chat.recall(&ana, recall(&g, "r", "gone")).await.unwrap();
+    let told = chat.touched(&g, zero).await.unwrap();
+    let says: Vec<_> = (told.messages.iter())
+        .map(|m| (m.id.as_str(), m.number, m.blocks.clone()))
+        .collect();
+    let all = [
+        ("old", 2, text("old")),
+        ("gone", 3, vec![]),
+        ("own", 4, text("new")),
+    ];
+    assert_eq!((says, told.after, told.more), (all.to_vec(), 6, false));
+
+    // Whoever hears of a log knows which conversation to ask of.
+    let logs = home.store.changes(0, 9).await.unwrap();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(conversation_of(&logs[0].log), Some(g.clone()));
+    assert_eq!(conversation_of("dot/ana"), None);
+
+    // From there on only what is new, of an older message too; who joins and
+    // who reacts is nothing said.
+    let add = Add {
+        conversation: g.clone(),
+        id: id("a"),
+        members: vec![bo.clone()],
+    };
+    chat.add(&ana, add).await.unwrap();
+    let none = chat.touched(&g, told.after).await.unwrap();
+    assert_eq!((none.messages.len(), none.after, none.more), (0, 7, false));
+    chat.edit(&ana, edit(&g, "e2", "old", "older"))
+        .await
+        .unwrap();
+    home.say(&g, "ana", "late").await;
+    let told = home.another().touched(&g, none.after).await.unwrap();
+    let names: Vec<_> = told.messages.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!((names, told.after), (vec!["old", "late"], 9));
+
+    // A page at a time.
+    for n in 0..MAX_PAGE {
+        home.say(&g, "ana", &format!("m{n}")).await;
+    }
+    let told = chat.touched(&g, zero).await.unwrap();
+    assert_eq!((told.after, told.more), (MAX_PAGE as u64, true));
+    let rest = chat.touched(&g, told.after).await.unwrap();
+    assert_eq!((rest.messages.len(), rest.more), (9, false));
+
+    // Each sees what they see, whatever they ask for.
+    assert_eq!(chat.sight(&ana).await.unwrap(), [(g.clone(), 1)]);
+    assert_eq!(chat.sight(&bo).await.unwrap(), [(g.clone(), 7)]);
+    assert_eq!(chat.sight(&dot("cy")).await.unwrap(), []);
+    let direct = chat.direct(&ana, Direct { with: bo.clone() }).await;
+    let direct = direct.unwrap().id;
+    home.say(&direct, "ana", "aside").await;
+    let mut asked = ["late", "own", "gone", "old", "never"].map(|m| (g.clone(), id(m)));
+    asked[4] = (direct, id("aside"));
+    asked.swap(1, 4);
+    let found = async |who: &Dot| {
+        let found = chat.found(who, &asked).await.unwrap();
+        let says = found.into_iter().map(|m| (m.id.to_string(), m.blocks));
+        says.collect::<Vec<_>>()
+    };
+    let aside = ("aside".into(), text("aside"));
+    let (late, own) = (("late".into(), text("late")), ("own".into(), text("new")));
+    let old = ("old".into(), text("older"));
+    assert_eq!(found(&ana).await, [late.clone(), aside.clone(), old, own]);
+    assert_eq!(found(&bo).await, [late, aside]);
+    assert_eq!(found(&dot("cy")).await, []);
 }
 
 /// After a start, all of a dot's read marks are known by one change: whoever

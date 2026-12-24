@@ -23,6 +23,10 @@ use crate::files::Files;
 use crate::id::{ConversationId, Dot, FileId, MessageId};
 use crate::store::{Change, Row, Store, StoreError};
 
+mod index;
+
+pub use index::{Said, Touched, conversation_of};
+
 /// The most messages, or conversations, in one answer, and how many if the
 /// asker does not say.
 pub const MAX_PAGE: usize = 100;
@@ -878,9 +882,27 @@ impl Chat {
         id: &ConversationId,
         messages: &[Wordless],
     ) -> Result<Vec<MessageView>, Fault> {
+        let says = self.says(id, messages.iter().filter_map(|m| m.words));
+        let says = says.await?;
+        let with_words = |message: &Wordless| {
+            let mut view = message.view.clone();
+            if let Some(number) = message.words {
+                view.blocks = says[&number].clone();
+            }
+            view
+        };
+        Ok(messages.iter().map(with_words).collect())
+    }
+
+    /// What each of the entries `numbers` says, which are of messages.
+    async fn says(
+        &self,
+        id: &ConversationId,
+        numbers: impl Iterator<Item = u64>,
+    ) -> Result<BTreeMap<u64, Vec<Block>>, Fault> {
         let log = talk(id);
-        let numbers: BTreeSet<u64> = messages.iter().filter_map(|m| m.words).collect();
-        let mut entries: BTreeMap<u64, Entry> = BTreeMap::new();
+        let numbers: BTreeSet<u64> = numbers.collect();
+        let mut says = BTreeMap::new();
         let mut wanted = numbers.iter().copied().peekable();
         while let Some(first) = wanted.next() {
             // Those that are near are read at once, with what is between.
@@ -891,23 +913,21 @@ impl Chat {
             let count = (last - first + 1) as usize;
             let rows = self.logs.store().read(&log, first - 1, count).await;
             for row in rows.map_err(storage)? {
-                if numbers.contains(&row.number) {
-                    entries.insert(row.number, entry_of(&log, &row)?);
+                if !numbers.contains(&row.number) {
+                    continue;
+                }
+                match entry_of(&log, &row)?.fact {
+                    Fact::Said { blocks, .. } | Fact::Edited { blocks, .. } => {
+                        says.insert(row.number, blocks);
+                    }
+                    _ => return Err(broken(&log, row.number, "it is no message")),
                 }
             }
         }
-        let with_words = |message: &Wordless| {
-            let mut view = message.view.clone();
-            if let Some(number) = message.words {
-                view.blocks = match entries.get(&number).map(|entry| &entry.fact) {
-                    Some(Fact::Said { blocks, .. } | Fact::Edited { blocks, .. }) => blocks.clone(),
-                    Some(_) => return Err(broken(&log, number, "it is no message")),
-                    None => return Err(broken(&log, number, "it is gone")),
-                };
-            }
-            Ok(view)
-        };
-        messages.iter().map(with_words).collect()
+        match numbers.iter().find(|n| !says.contains_key(n)) {
+            Some(number) => Err(broken(&log, *number, "it is gone")),
+            None => Ok(says),
+        }
     }
 }
 
