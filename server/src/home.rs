@@ -152,7 +152,7 @@ impl Home {
         there: Vec<Dot>,
     ) -> Result<Vec<Dot>, StoreError> {
         self.look(move |h, app| {
-            if h.persons.contains_key(&person) && has(h, app, &person) {
+            if h.persons.contains_key(&person) && h.uses(&person, app) {
                 return Vec::new();
             }
             let leaves = |dot: &Dot| match dot.as_str().parse::<Name>() {
@@ -244,13 +244,7 @@ fn resident(household: &Household, dot: &Dot) -> Option<(Kind, Name)> {
 /// The same, and none if they have not the app.
 fn kind(household: &Household, app: &Name, dot: &Dot) -> Option<Kind> {
     let (kind, person) = resident(household, dot)?;
-    has(household, app, &person).then_some(kind)
-}
-
-/// Whether `person` may use `app`. Everyone may where the household has not
-/// been told of any service.
-fn has(household: &Household, app: &Name, person: &Name) -> bool {
-    household.services.is_empty() || household.uses(person, app)
+    household.uses(&person, app).then_some(kind)
 }
 
 /// Whether two that are both here are kept from one another.
@@ -299,7 +293,7 @@ fn people(household: &Household, app: &Name, me: &Dot) -> Result<People, Refused
         };
         if person.dot == *me {
             asker = Some(person);
-        } else if has(household, app, name) && !kept_apart(mine, theirs) {
+        } else if household.uses(name, app) && !kept_apart(mine, theirs) {
             people.push(person);
         }
     }
@@ -307,7 +301,7 @@ fn people(household: &Household, app: &Name, me: &Dot) -> Result<People, Refused
         let OnePerson { dot, display } = one(name, &agent.display)?;
         if dot == *me {
             asker = Some(OnePerson { dot, display });
-        } else if has(household, app, &agent.acts_for) && !kept_apart(mine, Kind::Agent) {
+        } else if household.uses(&agent.acts_for, app) && !kept_apart(mine, Kind::Agent) {
             agents.push(OneAgent {
                 dot,
                 display,

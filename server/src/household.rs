@@ -364,6 +364,10 @@ pub struct Household {
     pub devices: BTreeMap<Device, Paired>,
     pub tickets: BTreeMap<TicketId, Ticket>,
     pub services: BTreeSet<Name>,
+    /// Whether it ever ran a service, those removed included. Not told: it is
+    /// for [`Household::uses`].
+    #[serde(skip)]
+    ran: bool,
 }
 
 impl Household {
@@ -568,6 +572,7 @@ impl Household {
                         format!("the home runs {service} already"),
                     ));
                 }
+                self.ran = true;
             }
             Change::RemoveService { service } => {
                 self.service(service)?;
@@ -600,8 +605,13 @@ impl Household {
     }
 
     /// Whether `person` may use `service`: an owner every one the home runs,
-    /// anyone else those they were given.
+    /// anyone else those they were given. Until the home runs a service for
+    /// the first time everyone may use any: it was set up by hand, and says
+    /// nothing of them.
     pub fn uses(&self, person: &Name, service: &Name) -> bool {
+        if !self.ran {
+            return true;
+        }
         let given = |member: &Member| member.owner || member.services.contains(service);
         self.services.contains(service) && self.persons.get(person).is_some_and(given)
     }

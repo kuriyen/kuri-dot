@@ -112,8 +112,8 @@ Once the household says which services the home runs, chat is one of them,
 under the name `chat`: owners have it, and those who were given it, and the
 agents of both. To the others whoever has not is not there. They are not
 named, nobody adds them or says anything to them, and what was said before is
-still there to read. Until the household names a service, as in a home set up
-by hand, everyone has it.
+still there to read. Until the household names its first service, as in a home
+set up by hand, everyone has it. Once the last one is removed, nobody has.
 
 An agent is a program paired with the gateway as one (`pair agent NAME
 --person WHO --app chat`), on any machine, and the household must have it as

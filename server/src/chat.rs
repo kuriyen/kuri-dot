@@ -1186,6 +1186,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_home_that_removes_its_last_service_has_no_chat() {
+        let home = Home::new();
+        let group = home.group(&["bo"]).await;
+        home.runs("chat");
+        home.grant("bo");
+        home.change(Change::RemoveService {
+            service: "chat".parse().unwrap(),
+        });
+        for asker in ["ana", "bo"] {
+            let list = api::List::default();
+            let refused = home.ask(device(asker, "app"), LIST, &list).await;
+            assert_eq!(code(refused), Code::NotMember, "{asker}");
+        }
+        home.forget("bo", 1).await.unwrap();
+        // ana has it again, to look who is there.
+        home.runs("chat");
+        assert_eq!(home.members(&group).await, ["ana"]);
+    }
+
+    #[tokio::test]
     async fn someone_removed_is_forgotten_with_their_agents() {
         let home = Home::new();
         home.adult("cy");
