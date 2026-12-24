@@ -1,5 +1,5 @@
 //! Who of the home may use an app of kuri-dot's, and whom they may reach:
-//! the same for chat and for calendars.
+//! the same for chat, for calendars and for notes.
 //!
 //! **Who.** A person, from the app or its page, by the claims the gateway
 //! puts on their device's request: `person`, a `role` of `app` or `page`,

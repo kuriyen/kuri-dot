@@ -1,4 +1,4 @@
-//! What chat and calendars are both made of: numbered logs that a host
+//! What chat, calendars and notes are all made of: numbered logs that a host
 //! keeps ([`Store`]) and each folds for itself ([`Logs`]), written by dots
 //! ([`Dot`]) who name what they write ([`Id`]) and may be with those their
 //! host says ([`Directory`]), and refusals all made the same ([`faults!`]).

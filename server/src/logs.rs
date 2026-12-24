@@ -1,12 +1,12 @@
 //! Logs in an embedded SQLite file, behind [`kuri_dot_log::Store`]: chat's
-//! in one of its own, and the calendars' in another.
+//! in one of its own, the calendars' in another and the notes' in a third.
 //!
-//! Neither is the household's file: they are written at different paces and
-//! by different rules. A backup takes all of them, and either of these can be
+//! None is the household's file: they are written at different paces and
+//! by different rules. A backup takes all of them, and any of these can be
 //! put back from a copy without the household's. The household is not to be
 //! put back to a time before theirs: it would no longer know every name it
 //! has given, and whoever was given one again would be in the conversations
-//! of the person who had it first, and have their calendars.
+//! of the person who had it first, and have their calendars and notes.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};

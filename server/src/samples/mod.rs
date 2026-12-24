@@ -10,6 +10,7 @@
 
 mod calendar;
 mod chat;
+mod note;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;

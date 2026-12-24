@@ -1,7 +1,7 @@
 [package]
 name = "kuri-dot"
 version = "0.0.0"
-description = "kuri-dot's service: a home's accounts, starting with its household, served as the Kuri Link app `dot`, chat between them, as `chat`, and their calendars, as `calendar`."
+description = "kuri-dot's service: a home's accounts, starting with its household, served as the Kuri Link app `dot`, chat between them, as `chat`, their calendars, as `calendar`, and their notes, as `note`."
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -14,6 +14,7 @@ fs4 = { version = "1.1.1", default-features = false, features = ["sync"] }
 kuri-dot-calendar = { path = "../calendar" }
 kuri-dot-chat = { path = "../chat" }
 kuri-dot-log = { path = "../log" }
+kuri-dot-note = { path = "../note" }
 kuri-link = { git = "https://github.com/kuriyen/kuri-link", tag = "v0.8.0" }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }

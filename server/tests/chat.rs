@@ -10,6 +10,7 @@ use common::{MINUTE, Running, loopback, start};
 use kuri_dot::calendar;
 use kuri_dot::chat::{APP, DIRECT, DOWNLOAD, FOLLOW, MESSAGES, SAY, UPLOAD};
 use kuri_dot::household::Change;
+use kuri_dot::note as notes;
 use kuri_dot::service::{self, WriteArgs};
 use kuri_dot_calendar::api::{CalendarView, Calendars, List, Make};
 use kuri_dot_chat::api::{
@@ -17,6 +18,7 @@ use kuri_dot_chat::api::{
     Say, Upload, Uploaded,
 };
 use kuri_dot_chat::{Block, Code, Fault};
+use kuri_dot_note::{What, api as note};
 use kuri_link::{
     CallError, Duplex, Gateway, Given, Household, Node, PairedAs, Pairing, PeerAddr, PeerSet,
     Person, Relays, Role, Scope, from_value, to_value,
@@ -244,6 +246,19 @@ async fn two_people_talk_and_it_is_kept() {
             ..made
         };
 
+        // And their notes.
+        let groceries = note::Make {
+            id: "n".parse().unwrap(),
+            title: "買菜".into(),
+            what: What::Text {
+                text: "牛奶".into(),
+            },
+        };
+        let noted: note::Changed = ask(&bo, &at, notes::APP, notes::MAKE, &groceries, &mut program)
+            .await
+            .unwrap();
+        let noted = noted.note.unwrap();
+
         while !state.join("gateway").exists() || state.join("gateway.ticket").exists() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -264,6 +279,13 @@ async fn two_people_talk_and_it_is_kept() {
         .await
         .unwrap();
         assert_eq!(calendars.calendars[1..], [made]);
+        let get = note::Get {
+            note: noted.id.clone(),
+        };
+        let kept: note::NoteView = ask(&bo, &at, notes::APP, notes::GET, &get, &mut program)
+            .await
+            .unwrap();
+        assert_eq!(kept, noted);
 
         // The stream went with the program, and goes on where it was.
         assert_eq!(next(&mut hearing).await, None);

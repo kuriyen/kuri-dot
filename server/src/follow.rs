@@ -1,4 +1,4 @@
-//! `chat.follow` and `calendar.follow`: what changes for someone, as it does,
+//! `chat.follow`, `calendar.follow` and `note.follow`: what changes for someone, as it does,
 //! on a Kuri Link stream.
 //!
 //! Each event is a frame as Kuri Link's own are: its length in 4 bytes,
@@ -28,7 +28,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until, timeout_at};
 
-/// What is followed on such a stream: chat, or calendars. A fault is what it
+/// What is followed on such a stream: chat, calendars or notes. A fault is what it
 /// prints as.
 pub trait Followed: Send + Sync + 'static {
     type Event: Serialize + Send + Sync;

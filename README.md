@@ -11,7 +11,8 @@ over [Kuri Link](https://github.com/kuriyen/kuri-link).
 > SQLite file behind an interface of its own, and served as the Kuri Link
 > app `dot`. Chat between the home's people is here too, served as the app
 > `chat`, and the home's agents talk there too, with pictures and files.
-> The calendars of them all are served as the app `calendar`.
+> The calendars of them all are served as the app `calendar`, and their
+> notes as `note`.
 > kuri-dot has no pages of its own: those are the Kuri app's.
 
 ## The household
@@ -189,7 +190,7 @@ To keep up with everything:
    the cursor: read everything again.
 5. An `end` event has the reason in it. After `too_many_streams`, more than
    12 open for one person, or 64 in the home, wait until someone looks. Those
-   of `calendar.follow` count too.
+   of `calendar.follow` and `note.follow` count too.
 
 A stream is that short because a device is admitted when it opens one: a
 device that was unpaired hears for a minute more at most.
@@ -260,11 +261,59 @@ was, and whether the list of them is, and a `heartbeat`. To keep up, read
 what is shown after `ready`, and again what a `changed` names. It says
 nothing of what happened, so no one is away too long.
 
+## Notes
+
+`note/` is notes themselves, a crate that knows no more of its host than chat
+does: its contract (`note/src/api.rs`) and its rules (`note/src/note.rs`).
+`server/` serves it to a home, to whom it serves chat, under the service
+`note`: whoever pairs a phone or an agent names that app as well.
+
+- A note is text, or a list of things to do. It has a title, and stays what it
+  was made as.
+- Only who made it sees it, until they share it with someone of the home by
+  name. Whoever has it shared with them changes it, adds to it and ticks it as
+  its owner does. Only the owner shares it on, takes others out of it and
+  deletes it; anyone else may leave it. Nothing of it goes outside the home.
+- An item of a list is one thing to do, and says who ticked it, and when. Two
+  who tick, add, move and remove items at the same time are both heard: ticked
+  by two, an item is ticked by who was first.
+- Whoever changes a text, or what an item says, says which version of it they
+  saw. If someone was before them, they are refused with `changed`, read it
+  again and decide again, so that nobody's words are lost unseen.
+- A minor and an agent have no note together. One is not shared with either
+  if the other has it or ever wrote in it, or if someone did whom the
+  household has no longer, for it does not say what they were. If someone who
+  has a note with an agent is said to be a minor afterwards, neither sees it
+  until one of them is out of it, nor after that what the other wrote.
+- A note of someone the home has no longer stays with those they shared it
+  with. They go on with it, and nobody shares it on or deletes it.
+- A note holds up to 256 KiB of text, a list up to 500 items of up to 500
+  characters. Everyone may make up to 2,000 notes.
+- The log keeps what a note said before, and a deleted one; no answer shows
+  them. An app that saves while someone writes does so when they pause and
+  not at every letter: each time, all of the text is kept.
+
+| Method | What it does |
+|---|---|
+| `note.people` | whom the asker may share with, as `chat.people` says it |
+| `note.list`, `note.get` | the asker's notes in short, last changed first; all of one |
+| `note.make`, `note.title`, `note.delete` | makes a note, calls it something else, does away with it |
+| `note.write` | changes a note's text |
+| `note.add`, `note.remove`, `note.move` | puts items on a list, takes them off, puts one elsewhere |
+| `note.reword`, `note.tick` | changes what an item says; says that some are done, or are not after all |
+| `note.share`, `note.unshare` | shares a note with someone; takes them out of it, or leaves it |
+| `note.follow` | opened, not called: tells which notes to read again, as they change |
+
+Whatever changes a note is answered with the note as it is then. An item that
+was removed may be put back, by adding it again under the id it had.
+`note.follow` is as `calendar.follow` is: a `changed` names the notes that are
+not as they were, and says whether the list of them is.
+
 ## Writing a client
 
 `samples/chat/` holds what chat is asked and what it answers, and
-`samples/calendar/` the same of calendars, byte for byte, one CBOR value in a
-file: `<method>.args.cbor` and `<method>.reply.cbor`, with
+`samples/calendar/` and `samples/note/` the same of calendars and of notes,
+byte for byte, one CBOR value in a file: `<method>.args.cbor` and `<method>.reply.cbor`, with
 one more word in the name where a method has several.
 `follow.event.<kind>.cbor` is one event and `follow.stream.bin` a stream as it
 comes, frames and all; `faults.cbor` is a refusal of every code; `later.…` is
@@ -276,10 +325,11 @@ The app on a phone and the kuri-dot at home are not updated on the same day.
 So, from the first tagged release on:
 
 - **What they answer only grows.** A client may meet a field, a kind of
-  event, a type of block or a fault's code that it does not know. It passes
-  over the field or the event. In place of the block it shows that there is
-  something it cannot show, and it does not edit that message, which would
-  lose the block. The code is a refusal like any other.
+  event, a type of block, a kind of note or a fault's code that it does not
+  know. It passes over the field or the event. In place of the block or the
+  note it shows that there is something it cannot show, and it does not edit
+  that message, which would lose the block. The code is a refusal like any
+  other.
 - **What they are asked is read whole or refused.** A kuri-dot that does not
   know an argument, or a block in a message, does not leave it out: what was
   said would not be what was meant. So whatever cannot do without something
@@ -298,7 +348,7 @@ kuri-dot STATE
 
 STATE is a folder kuri-dot keeps everything in: the household's log
 (`household.sqlite`), chat's (`chat.sqlite`), the calendars'
-(`calendar.sqlite`), the files in chat (`files/`),
+(`calendar.sqlite`), the notes' (`note.sqlite`), the files in chat (`files/`),
 its key, and the gateway's address. Whoever copies it copies `chat.sqlite`
 before `files/`, so that no message in the copy is without its file. It pairs with the gateway once, from a back-end ticket left in STATE
 as `gateway.ticket`, which it removes; from then on it finds the gateway by

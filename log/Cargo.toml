@@ -1,7 +1,7 @@
 [package]
 name = "kuri-dot-log"
 version = "0.0.0"
-description = "The numbered logs that chat and calendars are kept in, and the names in them."
+description = "The numbered logs that chat, calendars and notes are kept in, and the names in them."
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
