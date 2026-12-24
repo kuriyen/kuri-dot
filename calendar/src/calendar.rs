@@ -192,7 +192,7 @@ impl Calendar {
     /// knows, and asks first.
     pub fn check(&self, entry: &Entry) -> Result<(), Fault> {
         let by = &entry.by;
-        // What was taken over is not the owner's to do away with.
+        // By whom it was taken over, as what is on a dot's own calendar may be.
         let taken = |id: &Id| self.events.get(id).and_then(|kept| kept.taken.as_ref());
         let of = entry.fact.event().and_then(taken);
         if self.deleted {

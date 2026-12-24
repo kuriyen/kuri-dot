@@ -467,10 +467,11 @@ impl Calendars {
     }
 
     /// Does away with what [`Calendars::hand_over`] would hand over, and with
-    /// what else is to come on `from`'s own calendar. What is over stays as it
-    /// was. A calendar that someone else manages is not done away with: it is
-    /// theirs then, the first of them by name who may be with all who are on
-    /// it. With `private`, only the events on no calendar that `from` made go,
+    /// what else is to come on `from`'s own calendar. What is over there stays
+    /// as it was. A calendar that `from` made is deleted, and with it what is
+    /// over on it; but not one that someone else manages: it is theirs then,
+    /// the first of them by name who may be with all who are on it. With
+    /// `private`, only the events on no calendar that `from` made go,
     /// and of those only the private ones.
     ///
     /// It is the host's to say, as handing over is, and what of it fails is
