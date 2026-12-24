@@ -501,6 +501,53 @@ async fn others_see_when_and_not_what() {
     );
 }
 
+/// Whoever searches finds what they see all of, and is not told of the rest.
+#[tokio::test]
+async fn what_one_sees_is_found_by_what_it_says() {
+    let home = Home::new();
+    home.add("ana", "e", event(what("plan", 1, 9, 10), &["bo"]))
+        .await;
+    home.add("ana", "f", daily(what("plans", 3, 10, 11), &[]))
+        .await;
+    home.add("ana", "g", event(what("nap", 2, 10, 11), &[]))
+        .await;
+    let find = async |who: &str, most: usize| {
+        let holds = |what: &What| what.title.contains("plan");
+        let found = home.it.find(&dot(who), holds, most).await.unwrap();
+        let said = found.iter().map(|e| (e.id.to_string(), e.on.is_some()));
+        said.collect::<Vec<_>>()
+    };
+    let (e, f) = (("e".to_owned(), false), ("f".to_owned(), false));
+    assert_eq!(find("ana", 9).await, [f.clone(), e.clone()]);
+    assert_eq!(find("ana", 1).await, std::slice::from_ref(&f));
+    assert_eq!(find("bo", 9).await, std::slice::from_ref(&e));
+    assert_eq!(find("cy", 9).await, []);
+
+    // One of its times says so and the others do not.
+    let nap = home
+        .add("ana", "h", daily(what("nap", 5, 13, 14), &[]))
+        .await;
+    let one = To::One {
+        on: june(6),
+        now: what("plan b", 6, 13, 14),
+    };
+    let ask = change("ana", "c", "h", &nap.version, one);
+    home.it.change(&dot("ana"), ask).await.unwrap();
+    let h = ("h".to_owned(), true);
+    assert_eq!(find("ana", 9).await, [h, f, e]);
+
+    // Shared, it is found by all of it or, where only its times are, not.
+    let calendar = own("ana");
+    home.share("ana", &calendar, with("cy"), Some(Level::Busy))
+        .await;
+    assert_eq!(find("cy", 9).await, []);
+    home.share("ana", &calendar, with("cy"), Some(Level::Read))
+        .await;
+    assert_eq!(find("cy", 9).await.len(), 3);
+    home.part("ana", "cy");
+    assert_eq!(find("cy", 9).await, []);
+}
+
 #[tokio::test]
 async fn whoever_keeps_ones_calendar_sees_what_one_is_invited_to() {
     let home = Home::new();

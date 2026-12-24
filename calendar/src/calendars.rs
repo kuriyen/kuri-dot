@@ -346,6 +346,47 @@ impl Calendars {
         self.event(me, &ask.calendar, &ask.event, ask.on).await
     }
 
+    /// Up to `most` of the events that `me` finds on the calendars [`List`]
+    /// gives them and among what they are invited to, by what `holds` says of
+    /// what one is: only those they see all of, the one that begins last coming
+    /// first. Where that holds of one time alone and not of the event, it is
+    /// answered as on the first such time.
+    ///
+    /// For a host that lets a dot search. `holds` is asked of more than `me`
+    /// sees, and is to tell nobody.
+    pub async fn find(
+        &self,
+        me: &Dot,
+        holds: impl Fn(&What) -> bool,
+        most: usize,
+    ) -> Result<Vec<EventView>, Fault> {
+        self.follow().await?;
+        let there = self.folded().holding(me, holds);
+        let mut found = Vec::new();
+        for some in there.chunks(most.max(1)) {
+            let others = {
+                let folded = self.folded();
+                let there = some.iter().filter_map(|(_, id, event, _)| {
+                    let calendar = folded.calendars.get(id)?;
+                    Some((calendar.owner(), calendar.event_named(event)?))
+                });
+                there
+                    .flat_map(|(owner, kept)| std::iter::once(owner).chain(kept.dots()))
+                    .cloned()
+                    .collect()
+            };
+            let asker = self.asker(me, others).await?;
+            let folded = self.folded();
+            for (_, id, event, on) in some {
+                if found.len() == most {
+                    return Ok(found);
+                }
+                found.extend(folded.event(&asker, id, event, *on).ok());
+            }
+        }
+        Ok(found)
+    }
+
     /// Puts an event on a calendar.
     pub async fn add(&self, me: &Dot, ask: Add) -> Result<EventView, Fault> {
         let entry = self.entry(ask.id, me, Fact::Added { event: ask.event });
@@ -1033,6 +1074,42 @@ impl Folded {
             ahead.then_some(theirs)
         });
         there.collect()
+    }
+
+    /// The events on `me`'s calendars and those they are invited to, whether or
+    /// not they see what each is, of which `holds` holds: the date it begins,
+    /// where it is, and on which of its times alone if not on all. The last
+    /// come first.
+    fn holding(
+        &self,
+        me: &Dot,
+        holds: impl Fn(&What) -> bool,
+    ) -> Vec<(Date, CalendarId, Id, Option<Date>)> {
+        let mut there = BTreeSet::new();
+        let mut look = |id: &CalendarId, kept: &Kept| {
+            if holds(&kept.event.what) {
+                let first = kept.event.what.when.first();
+                there.insert((first, id.clone(), kept.id.clone(), None));
+                return;
+            }
+            let mut once = kept.once.iter();
+            let found = once.find_map(|(on, once)| {
+                let what = once.what.as_ref()?;
+                holds(what).then(|| (what.when.first(), *on))
+            });
+            if let Some((first, on)) = found {
+                there.insert((first, id.clone(), kept.id.clone(), Some(on)));
+            }
+        };
+        for id in self.mine(me) {
+            if let Some(calendar) = self.calendars.get(&id) {
+                calendar.events().for_each(|kept| look(&id, kept));
+            }
+        }
+        for (id, _, kept) in self.invitations(me) {
+            look(id, kept);
+        }
+        there.into_iter().rev().collect()
     }
 
     /// What `dot` is invited to or took over, with the calendar it is on.
