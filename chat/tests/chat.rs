@@ -977,6 +977,35 @@ async fn a_host_is_told_of_every_message_and_finds_only_what_a_dot_sees() {
     assert_eq!(found(&dot("cy")).await, []);
 }
 
+#[tokio::test]
+async fn groups_are_found_by_what_they_are_called() {
+    let home = Home::new();
+    let (ana, bo) = (dot("ana"), dot("bo"));
+    let make = async |by: &Dot, id: &str, name: &str| {
+        let mut ask = group(name, &["bo"]);
+        ask.id = self::id(id);
+        home.chat.group(by, ask).await.unwrap().id
+    };
+    let trip = make(&ana, "a", "trip").await;
+    let trips = make(&ana, "b", "old-trips").await;
+    make(&dot("cy"), "c", "trip-of-cy").await;
+    make(&ana, "d", "food").await;
+    let direct = Direct { with: bo.clone() };
+    home.chat.direct(&ana, direct).await.unwrap();
+    home.clock.store(9, Ordering::SeqCst);
+    home.say(&trip, "ana", "m").await;
+
+    let find = async |who: &Dot, most: usize| {
+        let named = |name: &str, _: &str| name.contains("trip");
+        let found = home.chat.groups(who, named, most).await.unwrap();
+        found.into_iter().map(|g| g.id).collect::<Vec<_>>()
+    };
+    assert_eq!(find(&ana, 9).await, [trip.clone(), trips]);
+    assert_eq!(find(&ana, 1).await, [trip]);
+    assert_eq!(find(&bo, 9).await.len(), 3);
+    assert_eq!(find(&dot("dee"), 9).await, []);
+}
+
 /// After a start, all of a dot's read marks are known by one change: whoever
 /// was told of some and cut off is still told of the rest.
 #[tokio::test]

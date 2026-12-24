@@ -110,6 +110,32 @@ impl Chat {
         Ok(folded.of(me).filter_map(seen).collect())
     }
 
+    /// Up to `most` of the groups `me` is in, by what `holds` says of what one
+    /// is called and is for, the last active first.
+    pub async fn groups(
+        &self,
+        me: &Dot,
+        holds: impl Fn(&str, &str) -> bool,
+        most: usize,
+    ) -> Result<Vec<ConversationView>, Fault> {
+        self.follow().await?;
+        let shown: Vec<Shown> = {
+            let folded = self.folded();
+            let mut active = folded.active(me, |conversation| {
+                let group = conversation.group();
+                group.is_some_and(|group| holds(&group.name, &group.description))
+            })?;
+            active.truncate(most);
+            let shown = active.iter().map(|one| folded.shown(me, &one.1));
+            shown.collect::<Result<_, _>>()?
+        };
+        let mut groups = Vec::with_capacity(shown.len());
+        for one in shown {
+            groups.push(self.with_words(one).await?);
+        }
+        Ok(groups)
+    }
+
     /// Those of `messages`, each in its conversation, that `me` sees and that
     /// are not taken back, as they see them and in the order given. Of the
     /// others nothing is said, nor of a conversation `me` is not in.

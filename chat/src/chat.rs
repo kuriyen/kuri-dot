@@ -455,16 +455,7 @@ impl Chat {
         // One more than are asked for, to know whether there is a next page.
         let found: Vec<(Active, Shown)> = {
             let folded = self.folded();
-            let mut active: Vec<Active> = Vec::new();
-            for id in folded.of(me) {
-                let conversation = folded.conversation(me, id)?;
-                let at = match conversation.last(me)? {
-                    Some(message) => message.at,
-                    None => conversation.made_at(),
-                };
-                active.push(Active(at, id.clone()));
-            }
-            active.sort_by(|a, b| b.cmp(a));
+            let mut active = folded.active(me, |_| true)?;
             active.retain(|one| after.as_ref().is_none_or(|after| one < after));
             active.truncate(limit + 1);
             let shown = |one: Active| folded.shown(me, &one.1).map(|shown| (one, shown));
@@ -1191,6 +1182,28 @@ impl Folded {
     fn of(&self, me: &Dot) -> impl Iterator<Item = &ConversationId> {
         let of = self.of.get(me).into_iter().flatten();
         of.filter(|id| !self.broken.contains_key(id))
+    }
+
+    /// Those of them that `keeps` says, the last active first.
+    fn active(
+        &self,
+        me: &Dot,
+        keeps: impl Fn(&Conversation) -> bool,
+    ) -> Result<Vec<Active>, Fault> {
+        let mut active: Vec<Active> = Vec::new();
+        for id in self.of(me) {
+            let conversation = self.conversation(me, id)?;
+            if !keeps(conversation) {
+                continue;
+            }
+            let at = match conversation.last(me)? {
+                Some(message) => message.at,
+                None => conversation.made_at(),
+            };
+            active.push(Active(at, id.clone()));
+        }
+        active.sort_by(|a, b| b.cmp(a));
+        Ok(active)
     }
 
     /// The groups among them.
