@@ -33,8 +33,9 @@ pub struct Entry {
     /// id from then on, and for [`Fact::Split`] the later event's.
     pub id: Id,
     /// Who wrote it, as the host proved them to be. Never taken from what a
-    /// request says of itself. For [`Fact::HandedOver`], which the host says
-    /// itself, who takes over.
+    /// request says of itself. Of what the host says itself, once someone is
+    /// gone: for [`Fact::HandedOver`] and [`Fact::Passed`] who takes over,
+    /// and for [`Fact::Cleared`] and [`Fact::Deleted`] who is gone.
     pub by: Dot,
     /// When, in Unix milliseconds, by the server's clock. For people to
     /// read: no rule depends on it.
@@ -73,7 +74,8 @@ pub enum Fact {
     Made { name: String },
     /// The calendar is called this.
     Named { name: String },
-    /// The calendar is gone, with all that is on it.
+    /// The calendar is gone, with all that is on it. Its owner says so, or
+    /// the host once they are gone.
     Deleted {},
     /// What `with` may do with the calendar; nothing if no level is said.
     Shared {
@@ -115,12 +117,21 @@ pub enum Fact {
         on: Option<Date>,
         answer: Reply,
     },
+    /// The calendar, which was `from`'s, is `to`'s from now on, with all that
+    /// is on it: a calendar that was made, and no dot's own. The host says
+    /// so, as it does the next two.
+    Passed { from: Dot, to: Dot },
     /// Of the events here that `from` organises, those that others are
     /// invited to and that have a time ending on the date `on` or later are
     /// `to`'s to organise from now on. The host says so, once `from` is gone.
     /// Nothing in it shows that: it is believed because only the host writes
     /// one. A host that takes entries from elsewhere takes none of these.
+    /// Not on a calendar that was made: that is passed on whole.
     HandedOver { from: Dot, to: Dot, on: Date },
+    /// The events here that `from` organises and that have a time ending on
+    /// the date `on` or later are not to be: all of them, or those that are
+    /// private.
+    Cleared { from: Dot, on: Date, private: bool },
 }
 
 impl Fact {
@@ -131,6 +142,7 @@ impl Fact {
             | Fact::Made { .. }
             | Fact::Named { .. }
             | Fact::Deleted {}
+            | Fact::Passed { .. }
             | Fact::Shared { .. } => false,
             Fact::Added { .. }
             | Fact::Changed { .. }
@@ -138,7 +150,8 @@ impl Fact {
             | Fact::Split { .. }
             | Fact::Cancelled { .. }
             | Fact::Answered { .. }
-            | Fact::HandedOver { .. } => true,
+            | Fact::HandedOver { .. }
+            | Fact::Cleared { .. } => true,
         }
     }
 

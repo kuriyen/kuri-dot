@@ -23,7 +23,7 @@ pub mod id;
 pub mod when;
 
 pub use calendar::{Calendar, Kept, Sight, Time};
-pub use calendars::Calendars;
+pub use calendars::{Calendars, Held};
 pub use entry::{Entry, Event, Fact, Level, Reply, What, With};
 pub use fault::{Code, Fault};
 pub use id::CalendarId;

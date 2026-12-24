@@ -734,3 +734,48 @@ fn what_is_over_by_the_day_is_not_handed_over() {
         assert_eq!(calendar.events().count(), usize::from(!goes), "{text}");
     }
 }
+
+#[test]
+fn what_the_host_says_of_who_is_gone_is_of_one_kind_of_calendar() {
+    let (ana, di, on) = (dot("ana"), dot("di"), june(10));
+    let passed = |from: &Dot, to: &Dot| Fact::Passed {
+        from: from.clone(),
+        to: to.clone(),
+    };
+    let cleared = Fact::Cleared {
+        from: ana.clone(),
+        on,
+        private: false,
+    };
+    let handed = Fact::HandedOver {
+        from: ana.clone(),
+        to: di.clone(),
+        on,
+    };
+    let own = Fact::Own {};
+    let made = Fact::Made {
+        name: "Team".into(),
+    };
+    for (first, by, fact, why) in [
+        (&own, "di", passed(&ana, &di), Some(Code::BadRequest)),
+        (&own, "di", handed.clone(), None),
+        (&own, "ana", cleared.clone(), None),
+        (&own, "di", cleared.clone(), Some(Code::BadRequest)),
+        (&made, "di", handed, Some(Code::BadRequest)),
+        (&made, "ana", cleared, Some(Code::BadRequest)),
+        (&made, "di", passed(&ana, &di), None),
+        (&made, "bo", passed(&ana, &di), Some(Code::BadRequest)),
+        (&made, "ana", passed(&ana, &ana), Some(Code::BadRequest)),
+        (&made, "di", passed(&dot("bo"), &di), Some(Code::Changed)),
+    ] {
+        let entry = |name: &str, by: &str, fact: &Fact| Entry {
+            id: id(name),
+            by: dot(by),
+            at: 0,
+            fact: fact.clone(),
+        };
+        let calendar = Calendar::begin(1, &entry("first", "ana", first)).unwrap();
+        let said = calendar.check(&entry("then", by, &fact));
+        assert_eq!(said.err().map(|fault| fault.code), why, "{by}: {fact:?}");
+    }
+}

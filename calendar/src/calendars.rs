@@ -98,6 +98,40 @@ pub struct Updates {
     pub after: Cursor,
 }
 
+/// What someone who is gone left to be taken over.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Held {
+    /// The events that others are invited to and that are not over, but for
+    /// those on a calendar they made.
+    pub events: usize,
+    /// How many of these are private.
+    pub private: usize,
+    /// The calendars they made, or that were passed to them.
+    pub calendars: usize,
+}
+
+impl std::iter::Sum for Held {
+    fn sum<I: Iterator<Item = Held>>(all: I) -> Held {
+        all.fold(Held::default(), |a, b| Held {
+            events: a.events + b.events,
+            private: a.private + b.private,
+            calendars: a.calendars + b.calendars,
+        })
+    }
+}
+
+/// What someone who is gone left on one calendar: that itself, or events.
+struct Theirs {
+    id: CalendarId,
+    from: Dot,
+    held: Held,
+    /// Everyone who is on it with what is left: who wrote any of it, who is
+    /// invited, and if it is the calendar itself, with whom it is shared.
+    dots: BTreeSet<Dot>,
+    /// Who else manages it, if it is the calendar itself.
+    managers: Vec<Dot>,
+}
+
 /// Who asks, and what those who matter to the answer are to them.
 struct Asker<'a> {
     me: &'a Dot,
@@ -388,60 +422,134 @@ impl Calendars {
         self.changing(me, &ask.calendar, ask.id, fact, &id).await
     }
 
-    /// How many events [`Calendars::hand_over`] would hand over.
-    pub async fn held(&self, from: &Dot, on: Date) -> Result<usize, Fault> {
+    /// What [`Calendars::hand_over`] would hand over.
+    pub async fn held(&self, from: &Dot, on: Date) -> Result<Held, Fault> {
         self.follow().await?;
-        let held = self.folded().held(from, on);
-        Ok(held.iter().map(|(_, many, _)| many).sum())
+        Ok(self.folded().held(from, on).iter().map(|a| a.held).sum())
     }
 
-    /// Makes `to` the organiser of what `from` organises, on whichever
-    /// calendar: all that others are invited to and that has a time ending on
-    /// `on` or later. Nothing else of `from`'s is told or given. Answers how
-    /// many events there were.
+    /// Gives `to` the calendars that `from` made, with all that is on them,
+    /// and makes `to` the organiser of what else `from` organises: all that
+    /// others are invited to and that has a time ending on `on` or later.
+    /// Nothing else of `from`'s is told or given. Answers what there was.
     ///
     /// Not for a dot to ask: the host does, once `from` is gone, and says
     /// who takes over; while `from` is there it is refused. Each calendar is
     /// written to by itself, and one that fails does not keep the others from
     /// it: then the answer is why, what could be handed over is, and
     /// [`Calendars::held`] says how much is left, for which to ask again.
-    pub async fn hand_over(&self, id: Id, from: &Dot, to: &Dot, on: Date) -> Result<usize, Fault> {
+    pub async fn hand_over(&self, id: Id, from: &Dot, to: &Dot, on: Date) -> Result<Held, Fault> {
         if from == to {
             let why = "someone takes over from someone else";
             return Err(Fault::new(Code::BadRequest, why));
         }
-        let gone = self.directory.gone(std::slice::from_ref(from)).await;
-        if gone.map_err(storage)?.is_empty() {
-            let why = format!("{from} is there, and what they called is theirs");
-            return Err(Fault::new(Code::NotAllowed, why));
-        }
+        self.gone(from).await?;
         self.follow().await?;
-        let held = self.folded().held(from, on);
-        let mut there: BTreeSet<Dot> = held.iter().flat_map(|(_, _, dots)| dots.clone()).collect();
-        there.insert(from.clone());
-        there.remove(to);
-        let there: Vec<Dot> = there.into_iter().collect();
-        let new = std::slice::from_ref(to);
-        if let Some((one, other)) = self.directory.apart(&there, new).await.map_err(storage)? {
+        let mut held = self.folded().held(from, on);
+        held.retain(|a| a.held != Held::default());
+        let mut there: BTreeSet<&Dot> = held.iter().flat_map(|a| &a.dots).collect();
+        there.insert(from);
+        if let Some((one, other)) = self.apart(there, to).await? {
             return Err(Fault::new(
                 Code::Unreachable,
                 format!("{one} and {other} cannot be on one calendar"),
             ));
         }
-        let (from, to) = (from.clone(), to.clone());
-        let entry = self.entry(id, &to.clone(), Fact::HandedOver { from, to, on });
-        let (mut many, mut failed) = (0, None);
-        for (calendar, events, _) in held {
+        let says = held.into_iter().map(|a| {
+            let (from, to) = (from.clone(), to.clone());
+            let fact = match a.held.calendars {
+                0 => Fact::HandedOver { from, to, on },
+                _ => Fact::Passed { from, to },
+            };
+            (a, fact)
+        });
+        self.say(&id, says.collect()).await
+    }
+
+    /// Does away with what [`Calendars::hand_over`] would hand over, and with
+    /// what else is to come on `from`'s own calendar. What is over stays as it
+    /// was. A calendar that someone else manages is not done away with: it is
+    /// theirs then, the first of them by name who may be with all who are on
+    /// it. With `private`, only the events on no calendar that `from` made go,
+    /// and of those only the private ones.
+    ///
+    /// It is the host's to say, as handing over is, and what of it fails is
+    /// told as there.
+    pub async fn clear(&self, id: Id, from: &Dot, on: Date, private: bool) -> Result<Held, Fault> {
+        self.gone(from).await?;
+        self.follow().await?;
+        let mut says = Vec::new();
+        let held = self.folded().held(from, on);
+        for mut a in held {
+            let from = from.clone();
+            if a.held.calendars == 0 {
+                if private {
+                    a.held.events = a.held.private;
+                }
+                if private && a.held.private == 0 {
+                    continue;
+                }
+                says.push((a, Fact::Cleared { from, on, private }));
+                continue;
+            }
+            if private {
+                continue;
+            }
+            let mut fact = Fact::Deleted {};
+            for to in &a.managers {
+                if self.apart(a.dots.iter().collect(), to).await?.is_none() {
+                    let to = to.clone();
+                    fact = Fact::Passed { from, to };
+                    break;
+                }
+            }
+            says.push((a, fact));
+        }
+        self.say(&id, says).await
+    }
+
+    /// Refuses while `dot` is there: what they called is theirs.
+    async fn gone(&self, dot: &Dot) -> Result<(), Fault> {
+        let gone = self.directory.gone(std::slice::from_ref(dot)).await;
+        if gone.map_err(storage)?.is_empty() {
+            let why = format!("{dot} is there, and what they called is theirs");
+            return Err(Fault::new(Code::NotAllowed, why));
+        }
+        Ok(())
+    }
+
+    /// Whether `to` may not be with those `there`, and who with whom.
+    async fn apart(
+        &self,
+        mut there: BTreeSet<&Dot>,
+        to: &Dot,
+    ) -> Result<Option<(Dot, Dot)>, Fault> {
+        there.remove(to);
+        let there: Vec<Dot> = there.into_iter().cloned().collect();
+        let new = std::slice::from_ref(to);
+        self.directory.apart(&there, new).await.map_err(storage)
+    }
+
+    /// Writes for the host what becomes of each, as `id`: for whoever is
+    /// gone, or for who takes it over. Answers what was done, if all was.
+    async fn say(&self, id: &Id, says: Vec<(Theirs, Fact)>) -> Result<Held, Fault> {
+        let (mut all, mut failed) = (Vec::new(), None);
+        for (a, fact) in says {
+            let by = match &fact {
+                Fact::HandedOver { to, .. } | Fact::Passed { to, .. } => to,
+                _ => &a.from,
+            };
+            let entry = self.entry(id.clone(), &by.clone(), fact);
             let done = async {
-                self.append(&calendar, &entry).await?;
-                self.settled(&calendar, &entry).await
+                self.append(&a.id, &entry).await?;
+                self.settled(&a.id, &entry).await
             };
             match done.await {
-                Ok(()) => many += events,
+                Ok(()) => all.push(a.held),
                 Err(fault) => failed = failed.or(Some(fault)),
             }
         }
-        failed.map_or(Ok(many), Err)
+        failed.map_or_else(|| Ok(all.into_iter().sum()), Err)
     }
 
     /// Writes `fact` and answers with the event as it is then.
@@ -872,10 +980,10 @@ impl Folded {
         others
     }
 
-    /// What someone who takes over from `from` gets, but for what is on a
-    /// calendar that is set aside: the calendars, how many events on each and
-    /// whom they are about.
-    fn held(&self, from: &Dot, on: Date) -> Vec<(CalendarId, usize, BTreeSet<Dot>)> {
+    /// What someone who takes over from `from` gets, by calendar, but for
+    /// what is on one that is set aside. `from`'s own may be there with
+    /// nothing that others are invited to.
+    fn held(&self, from: &Dot, on: Date) -> Vec<Theirs> {
         let mut ids: BTreeSet<&CalendarId> = self.of.get(from).into_iter().flatten().collect();
         ids.extend(
             self.invited
@@ -889,12 +997,39 @@ impl Folded {
         ids.retain(|id| !self.broken.contains_key(id));
         let there = ids.into_iter().filter_map(|id| {
             let calendar = self.calendars.get(id)?;
-            let (mut many, mut dots) = (0, BTreeSet::new());
+            let mut theirs = Theirs {
+                id: id.clone(),
+                from: from.clone(),
+                held: Held::default(),
+                dots: BTreeSet::new(),
+                managers: Vec::new(),
+            };
+            let Held {
+                events,
+                private,
+                calendars,
+            } = &mut theirs.held;
+            let dots = &mut theirs.dots;
+            if calendar.name().is_some() {
+                // Shared with them, or theirs.
+                if calendar.owner() != from {
+                    return None;
+                }
+                *calendars = 1;
+                dots.extend(calendar.events().flat_map(Kept::dots).cloned());
+                dots.extend(calendar.shared().keys().cloned());
+                let shared = calendar.shared().iter();
+                let managers = shared.filter(|(_, level)| **level == Level::Manage);
+                theirs.managers = managers.map(|(dot, _)| dot.clone()).collect();
+                return Some(theirs);
+            }
             for kept in calendar.held(from, on) {
-                many += 1;
+                *events += 1;
+                *private += usize::from(kept.event.what.private);
                 dots.extend(kept.dots().cloned());
             }
-            (many > 0).then(|| (id.clone(), many, dots))
+            let ahead = calendar.ahead(from, on).next().is_some();
+            ahead.then_some(theirs)
         });
         there.collect()
     }

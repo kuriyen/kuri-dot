@@ -8,8 +8,8 @@ use jiff::civil::{Date, date};
 use kuri_dot_calendar::api::*;
 use kuri_dot_calendar::calendars::{MAX_DAYS, MAX_DOTS, MAX_MADE, MAX_TIMES};
 use kuri_dot_calendar::{
-    CalendarId, Calendars, Code, Directory, Dot, Event, Every, Fault, Id, Level, Repeat, Reply,
-    Store, What, When, With, Zones,
+    CalendarId, Calendars, Code, Directory, Dot, Event, Every, Fault, Held, Id, Level, Repeat,
+    Reply, Store, What, When, With, Zones,
 };
 use kuri_dot_log::directory::Apart;
 use kuri_dot_log::store::{Answer as Stored, Memory};
@@ -29,6 +29,14 @@ fn id(s: &str) -> Id {
 
 fn own(s: &str) -> CalendarId {
     CalendarId::own(&dot(s))
+}
+
+fn held(events: usize, private: usize, calendars: usize) -> Held {
+    Held {
+        events,
+        private,
+        calendars,
+    }
 }
 
 fn june(day: i8) -> Date {
@@ -126,9 +134,18 @@ impl Home {
         *self.directory.1.lock().unwrap() = Gone { dots, stand };
     }
 
-    async fn hand_over(&self, name: &str, from: &str, to: &str) -> Result<usize, Fault> {
+    async fn hand_over(&self, name: &str, from: &str, to: &str) -> Result<Held, Fault> {
         let (from, to) = (dot(from), dot(to));
         self.it.hand_over(id(name), &from, &to, june(10)).await
+    }
+
+    async fn held(&self, from: &str) -> Held {
+        self.it.held(&dot(from), june(10)).await.unwrap()
+    }
+
+    async fn clear(&self, name: &str, from: &str, private: bool) -> Result<Held, Fault> {
+        let from = dot(from);
+        self.it.clear(id(name), &from, june(10), private).await
     }
 
     fn meet(&self) {
@@ -1239,9 +1256,12 @@ async fn someone_takes_over_what_others_are_invited_to() {
     let home = left().await;
     let bo = home.it.updates(&dot("bo"), None).await.unwrap().after;
     let di = home.it.updates(&dot("di"), None).await.unwrap().after;
-    assert_eq!(home.it.held(&dot("ana"), june(10)).await.unwrap(), 2);
-    assert_eq!(home.hand_over("h", "ana", "di").await.unwrap(), 2);
-    assert_eq!(home.it.held(&dot("ana"), june(10)).await.unwrap(), 0);
+    assert_eq!(home.held("ana").await, held(2, 0, 0));
+    assert_eq!(
+        home.hand_over("h", "ana", "di").await.unwrap(),
+        held(2, 0, 0)
+    );
+    assert_eq!(home.held("ana").await, held(0, 0, 0));
     assert_eq!(home.told("bo", &bo).await.0, [own("bo")]);
     assert_eq!(home.told("di", &di).await.0, [own("di")]);
 
@@ -1302,7 +1322,10 @@ async fn someone_takes_over_what_others_are_invited_to() {
 async fn what_was_taken_over_is_handed_on() {
     let home = left().await;
     // Bo was invited, and organises it now.
-    assert_eq!(home.hand_over("h", "ana", "bo").await.unwrap(), 2);
+    assert_eq!(
+        home.hand_over("h", "ana", "bo").await.unwrap(),
+        held(2, 0, 0)
+    );
     let daily = home.get("bo", "ana", "daily").await.unwrap();
     assert!(daily.change);
     assert_eq!(daily.event.guests, [dot("cy")]);
@@ -1323,14 +1346,18 @@ async fn what_was_taken_over_is_handed_on() {
     assert_eq!(code(home.get("ana", "ana", "daily").await), Code::NotFound);
     assert!(home.get("cy", "ana", "daily").await.unwrap().left);
     // Only what others are invited to goes on: of `last` none are left.
-    assert_eq!(home.hand_over("i", "bo", "ana").await.unwrap(), 1);
+    assert_eq!(
+        home.hand_over("i", "bo", "ana").await.unwrap(),
+        held(1, 0, 0)
+    );
     assert_eq!(said(&home.on("ana", None, 11, 11).await), ["daily 249"]);
     let daily = home.get("ana", "ana", "daily").await.unwrap();
     assert_eq!((daily.change, daily.organiser), (true, dot("ana")));
 }
 
-#[tokio::test]
-async fn what_was_taken_over_outlives_the_calendar_it_was_on() {
+/// A calendar of Ana's that Cy and everyone write on, with something on it
+/// that Bo is invited to and something that nobody is, and Ana is gone.
+async fn team(managers: &[&str]) -> (Home, CalendarId) {
     let home = Home::new();
     let make = Make {
         id: id("m"),
@@ -1339,41 +1366,145 @@ async fn what_was_taken_over_outlives_the_calendar_it_was_on() {
     let team = home.it.make(&dot("ana"), make).await.unwrap().id;
     home.share("ana", &team, With::Everyone {}, Some(Level::Write))
         .await;
+    for manager in managers {
+        let with = With::Dot { dot: dot(manager) };
+        home.share("ana", &team, with, Some(Level::Manage)).await;
+    }
     for (name, guests) in [("meet", &["bo"][..]), ("alone", &[])] {
         let ask = add(&team, name, event(what(name, 12, 9, 10), guests));
         home.it.add(&dot("cy"), ask).await.unwrap();
     }
     home.go(&["ana"], true);
-    assert_eq!(home.hand_over("h", "ana", "di").await.unwrap(), 1);
+    (home, team)
+}
+
+#[tokio::test]
+async fn a_calendar_goes_on_with_all_that_is_on_it() {
+    let (home, team) = team(&["di"]).await;
+    // It is there for nobody, but what is on it for who is invited.
+    assert!(home.on("cy", None, 12, 12).await.is_empty());
+    assert_eq!(said(&home.on("bo", None, 12, 12).await), ["meet 273"]);
+    let cy = home.it.updates(&dot("cy"), None).await.unwrap().after;
+    let di = home.it.updates(&dot("di"), None).await.unwrap().after;
+    assert_eq!(home.held("ana").await, held(0, 0, 1));
+    let given = home.hand_over("h", "ana", "di").await.unwrap();
+    assert_eq!(
+        (given, home.held("ana").await),
+        (held(0, 0, 1), held(0, 0, 0))
+    );
+    // Those who follow are told that there is another calendar.
+    for (who, after) in [("cy", cy), ("di", di)] {
+        let (calendars, list, _) = home.told(who, &after).await;
+        assert!(list && calendars.contains(&team), "{who}");
+    }
+    let look = async |by: &str| {
+        let ask = Look {
+            calendar: team.clone(),
+        };
+        home.it.look(&dot(by), ask).await
+    };
+    let view = look("di").await.unwrap();
+    assert_eq!((view.owner, view.level), (dot("di"), Level::Manage));
+    assert!(view.shared.unwrap().dots.is_empty());
+    let mut on = said(&home.on("cy", None, 12, 12).await);
+    on.sort();
+    assert_eq!(on, ["alone 273", "meet 273"]);
+    let meet = home.it.get(&dot("bo"), get(&team, "meet", None)).await;
+    let meet = meet.unwrap();
+    assert_eq!((meet.organiser, meet.left), (dot("di"), false));
+    // Ana, back, sees of it what everyone does.
     home.go(&[], true);
-    // It is no more of the calendar, whatever that is shared for.
-    assert_eq!(said(&home.on("cy", None, 12, 12).await), ["alone 273"]);
+    let view = look("ana").await.unwrap();
+    assert_eq!((view.owner, view.level), (dot("di"), Level::Write));
+    // It is Di's to delete, and to be passed on; another server reads it so.
+    home.go(&["di"], true);
+    assert_eq!(
+        home.hand_over("i", "di", "cy").await.unwrap(),
+        held(0, 0, 1)
+    );
     let gone = Delete {
         calendar: team.clone(),
         id: id("gone"),
     };
-    home.it.delete(&dot("ana"), gone).await.unwrap();
-    assert_eq!(said(&home.on("bo", None, 12, 12).await), ["meet 273"]);
-    // Di called one too, and is gone in turn. Both go on: to Cy, and to Ana,
-    // whose the calendar was, and to Di again.
-    let ask = add(&own("di"), "too", event(what("too", 12, 10, 11), &["bo"]));
-    home.it.add(&dot("di"), ask).await.unwrap();
-    for (name, from, to) in [("i", "di", "cy"), ("j", "cy", "ana"), ("k", "ana", "di")] {
-        home.go(&[from], true);
-        assert_eq!(home.hand_over(name, from, to).await.unwrap(), 2);
-        assert_eq!(home.it.held(&dot(from), june(10)).await.unwrap(), 0);
-        let on = home.on(to, None, 12, 12).await;
-        assert_eq!(said(&on), ["meet 273", "too 274"]);
-        assert!(on.iter().all(|t| t.what.as_ref().unwrap().change));
-        let (bo, other) = (dot("bo"), home.another());
-        let on = other.between(&bo, between(None, 12, 12)).await;
-        assert_eq!(on.unwrap().times.len(), 2);
+    home.another().delete(&dot("cy"), gone).await.unwrap();
+    assert!(home.on("bo", None, 12, 12).await.is_empty());
+}
+
+#[tokio::test]
+async fn nobody_comes_by_a_calendar_to_be_with_whom_they_may_not() {
+    let (home, _) = team(&[]).await;
+    for (a, b) in [("di", "bo"), ("di", "cy")] {
+        home.meet();
+        home.part(a, b);
+        let di = home.hand_over("h", "ana", "di").await;
+        assert_eq!(code(di), Code::Unreachable, "{b} is on it");
     }
-    let meet = home.it.get(&dot("di"), get(&team, "meet", None)).await;
-    let ask = Cancel {
-        calendar: team,
-        ..cancel("ana", "off", "meet", &meet.unwrap().version, Which::All {})
+    home.meet();
+    let ana = home.hand_over("h", "bo", "ana").await;
+    assert_eq!(code(ana), Code::NotAllowed);
+}
+
+#[tokio::test]
+async fn what_someone_left_is_cleared_away() {
+    let home = left().await;
+    let secret = |name: &str, guests: &[&str]| {
+        let mut event = event(what(name, 12, 1, 2), guests);
+        event.what.private = true;
+        event
     };
-    home.it.cancel(&dot("di"), ask).await.unwrap();
-    assert_eq!(said(&home.on("bo", None, 12, 12).await), ["too 274"]);
+    home.go(&[], true);
+    home.add("ana", "talk", secret("talk", &["bo"])).await;
+    home.add("ana", "diary", secret("diary", &[])).await;
+    assert_eq!(code(home.clear("x", "ana", false).await), Code::NotAllowed);
+    home.go(&["ana"], true);
+    assert_eq!(home.held("ana").await, held(3, 1, 0));
+
+    // What is private, alone; then the rest. What is over stays.
+    let bo = home.it.updates(&dot("bo"), None).await.unwrap().after;
+    assert_eq!(home.clear("a", "ana", true).await.unwrap(), held(1, 1, 0));
+    assert_eq!(home.told("bo", &bo).await.0, [own("bo")]);
+    assert_eq!(code(home.get("bo", "ana", "talk").await), Code::NotFound);
+    assert_eq!(home.held("ana").await, held(2, 0, 0));
+    assert_eq!(home.clear("b", "ana", true).await.unwrap(), held(0, 0, 0));
+    assert_eq!(home.clear("c", "ana", false).await.unwrap(), held(2, 0, 0));
+    assert_eq!(home.held("ana").await, held(0, 0, 0));
+    assert_eq!(said(&home.on("bo", None, 9, 20).await), ["past 206"]);
+    home.go(&[], true);
+    assert_eq!(said(&home.on("ana", None, 9, 20).await), ["past 206"]);
+}
+
+#[tokio::test]
+async fn what_was_taken_over_is_cleared_away_too() {
+    let home = left().await;
+    home.hand_over("h", "ana", "di").await.unwrap();
+    home.go(&["ana", "di"], true);
+    assert_eq!(home.clear("c", "di", false).await.unwrap(), held(2, 0, 0));
+    assert_eq!(said(&home.on("bo", None, 9, 20).await), ["past 206"]);
+}
+
+#[tokio::test]
+async fn a_calendar_that_someone_else_manages_is_not_cleared_away() {
+    // Bo may not be with Cy, who wrote on it, so it is Di's.
+    let (home, team) = team(&["bo", "di"]).await;
+    home.part("bo", "cy");
+    assert_eq!(home.clear("x", "ana", true).await.unwrap(), held(0, 0, 0));
+    assert_eq!(home.clear("c", "ana", false).await.unwrap(), held(0, 0, 1));
+    let ask = Look { calendar: team };
+    let view = home.it.look(&dot("di"), ask).await.unwrap();
+    assert_eq!(view.owner, dot("di"));
+}
+
+#[tokio::test]
+async fn a_calendar_that_nobody_else_manages_is_cleared_away() {
+    let (home, team) = team(&[]).await;
+    assert_eq!(home.clear("c", "ana", false).await.unwrap(), held(0, 0, 1));
+    assert_eq!(home.held("ana").await, held(0, 0, 0));
+    assert!(home.on("bo", None, 12, 12).await.is_empty());
+    home.go(&[], true);
+    for who in ["ana", "cy"] {
+        let ask = Look {
+            calendar: team.clone(),
+        };
+        assert_eq!(code(home.it.look(&dot(who), ask).await), Code::NotFound);
+    }
 }

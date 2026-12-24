@@ -195,7 +195,7 @@ impl Calendar {
         // What was taken over is not the owner's to do away with.
         let taken = |id: &Id| self.events.get(id).and_then(|kept| kept.taken.as_ref());
         let of = entry.fact.event().and_then(taken);
-        if self.deleted && of.is_none() && !matches!(entry.fact, Fact::HandedOver { .. }) {
+        if self.deleted {
             return no(Code::NotFound, "no such calendar");
         }
         match &entry.fact {
@@ -300,7 +300,25 @@ impl Calendar {
             Fact::HandedOver { from, to, .. } if from == to || by != to => {
                 no(Code::BadRequest, "someone takes over from someone else")
             }
+            Fact::HandedOver { .. } | Fact::Cleared { .. } if self.name.is_some() => no(
+                Code::BadRequest,
+                "what is on it goes where the calendar does",
+            ),
             Fact::HandedOver { .. } => Ok(()),
+            Fact::Cleared { from, .. } if by != from => {
+                no(Code::BadRequest, "only what was their own is cleared away")
+            }
+            Fact::Cleared { .. } => Ok(()),
+            Fact::Passed { from, to } if from == to || by != to => {
+                no(Code::BadRequest, "someone takes over from someone else")
+            }
+            Fact::Passed { .. } if self.name.is_none() => {
+                no(Code::BadRequest, "a dot's own calendar stays")
+            }
+            Fact::Passed { from, .. } if *from != self.owner => {
+                no(Code::Changed, format!("it is not {from}'s"))
+            }
+            Fact::Passed { .. } => Ok(()),
         }
     }
 
@@ -381,7 +399,7 @@ impl Calendar {
             }
             Fact::Deleted {} => {
                 self.deleted = true;
-                self.events.retain(|_, kept| kept.taken.is_some());
+                self.events.clear();
             }
             Fact::Shared { with, level } => match (with, level) {
                 (With::Everyone {}, level) => self.everyone = *level,
@@ -429,13 +447,21 @@ impl Calendar {
                 let ids: Vec<Id> = self.held(from, *on).map(|kept| kept.id.clone()).collect();
                 for id in ids {
                     let kept = self.events.get_mut(&id).expect("it is held");
-                    // On a calendar that is no more, it is nobody's but by
-                    // name.
-                    kept.taken = (self.deleted || *to != self.owner).then(|| to.clone());
+                    kept.taken = (*to != self.owner).then(|| to.clone());
                     // Who was invited to it organises it now.
                     kept.event.guests.retain(|dot| dot != to);
                     kept.answers.remove(to);
                 }
+            }
+            Fact::Passed { to, .. } => {
+                self.owner = to.clone();
+                self.shared.remove(to);
+            }
+            Fact::Cleared { from, on, private } => {
+                let ahead = self.ahead(from, *on);
+                let ahead = ahead.filter(|kept| kept.event.what.private || !private);
+                let ids: BTreeSet<Id> = ahead.map(|kept| kept.id.clone()).collect();
+                self.events.retain(|id, _| !ids.contains(id));
             }
         }
         Ok(())
@@ -478,7 +504,8 @@ impl Calendar {
         &self.named
     }
 
-    /// What its owner called it last; `None` for a dot's own.
+    /// What its owner called it last, or whoever's it was before; `None` for
+    /// a dot's own.
     pub fn owners_name(&self) -> Option<&str> {
         self.owners_name.as_deref()
     }
@@ -550,7 +577,14 @@ impl Calendar {
                 let theirs = self.events.values().filter(theirs);
                 about.invited.extend(theirs.flat_map(invited));
             }
-            Fact::Deleted {} => about.invited.extend(self.events.values().flat_map(invited)),
+            Fact::Cleared { from, .. } => {
+                let theirs = |kept: &&Kept| self.organiser(kept) == from;
+                let theirs = self.events.values().filter(theirs);
+                about.invited.extend(theirs.flat_map(invited));
+            }
+            Fact::Deleted {} | Fact::Passed { .. } => {
+                about.invited.extend(self.events.values().flat_map(invited))
+            }
             _ => {}
         }
         if !fact.is_of_events() && !self.deleted {
@@ -616,9 +650,14 @@ impl Calendar {
     /// What someone who takes over from `from` gets: see
     /// [`Fact::HandedOver`].
     pub(crate) fn held<'a>(&'a self, from: &'a Dot, on: Date) -> impl Iterator<Item = &'a Kept> {
-        self.events.values().filter(move |kept| {
-            self.organiser(kept) == from && !kept.event.guests.is_empty() && kept.goes_on(on)
-        })
+        let ahead = self.ahead(from, on);
+        ahead.filter(|kept| !kept.event.guests.is_empty())
+    }
+
+    /// What `from` organises here that has a time ending on `on` or later.
+    pub(crate) fn ahead<'a>(&'a self, from: &'a Dot, on: Date) -> impl Iterator<Item = &'a Kept> {
+        let events = self.events.values();
+        events.filter(move |kept| self.organiser(kept) == from && kept.goes_on(on))
     }
 
     /// How much `dot` sees of the event, or of one time of it that is
