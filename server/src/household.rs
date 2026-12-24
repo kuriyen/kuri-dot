@@ -364,10 +364,15 @@ pub struct Household {
     pub devices: BTreeMap<Device, Paired>,
     pub tickets: BTreeMap<TicketId, Ticket>,
     pub services: BTreeSet<Name>,
-    /// Whether it ever ran a service, those removed included. Not told: it is
-    /// for [`Household::uses`].
-    #[serde(skip)]
-    ran: bool,
+    /// Whether it ever ran a service, those removed included. One that does not
+    /// say is taken to have, so that [`Household::uses`] lets in nobody on that
+    /// account.
+    #[serde(default = "yes")]
+    pub ran: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Household {
@@ -609,7 +614,7 @@ impl Household {
     /// the first time everyone may use any: it was set up by hand, and says
     /// nothing of them.
     pub fn uses(&self, person: &Name, service: &Name) -> bool {
-        if !self.ran {
+        if !self.ran && self.services.is_empty() {
             return true;
         }
         let given = |member: &Member| member.owner || member.services.contains(service);
@@ -1011,6 +1016,31 @@ mod tests {
         })
         .unwrap();
         assert!(h.persons[&n("bo")].owner);
+    }
+
+    /// Whoever reads a household that was told answers as the home does.
+    #[test]
+    fn read_back_it_is_the_same() {
+        let mut h = Household::default();
+        let open = |h: &Household| h.uses(&n("bo"), &n("chat"));
+        let back = |h: &Household| {
+            let told = serde_json::to_value(h).unwrap();
+            let read: Household = serde_json::from_value(told.clone()).unwrap();
+            assert_eq!(read, *h);
+            (told, read)
+        };
+        assert!(open(&h) && open(&back(&h).1));
+        for change in [
+            Change::AddService { service: n("chat") },
+            Change::RemoveService { service: n("chat") },
+        ] {
+            h.apply(&change).unwrap();
+            let (mut told, read) = back(&h);
+            assert!(!open(&h) && !open(&read));
+            // One that does not say whether it ever ran any lets nobody in.
+            told.as_object_mut().unwrap().remove("ran");
+            assert!(!open(&serde_json::from_value(told).unwrap()));
+        }
     }
 
     #[test]
