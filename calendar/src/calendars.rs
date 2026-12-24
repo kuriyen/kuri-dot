@@ -346,7 +346,7 @@ impl Calendars {
         self.event(me, &ask.calendar, &ask.event, ask.on).await
     }
 
-    /// Up to `most` of the events that `me` finds on the calendars [`List`]
+    /// Up to `most`, and to [`MAX_TIMES`], of the events that `me` finds on the calendars [`List`]
     /// gives them and among what they are invited to, by what `holds` says of
     /// what one is: only those they see all of, the one that begins last coming
     /// first. Where that holds of one time alone and not of the event, it is
@@ -361,6 +361,7 @@ impl Calendars {
         most: usize,
     ) -> Result<Vec<EventView>, Fault> {
         self.follow().await?;
+        let most = most.min(MAX_TIMES);
         let there = self.folded().holding(me, holds);
         let mut found = Vec::new();
         for some in there.chunks(most.max(1)) {

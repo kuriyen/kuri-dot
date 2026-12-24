@@ -99,7 +99,8 @@ impl Chat {
     }
 
     /// The conversations `me` is in, each with the number of the first entry
-    /// they see: of the messages there, those numbered so or later.
+    /// they see: of the messages there, those numbered so or later. One whose
+    /// log does not read is left out, as if they were not in it.
     pub async fn sight(&self, me: &Dot) -> Result<Vec<(ConversationId, u64)>, Fault> {
         self.follow().await?;
         let folded = self.folded();
@@ -110,7 +111,7 @@ impl Chat {
         Ok(folded.of(me).filter_map(seen).collect())
     }
 
-    /// Up to `most` of the groups `me` is in, by what `holds` says of what one
+    /// Up to `most`, and to [`MAX_PAGE`], of the groups `me` is in, by what `holds` says of what one
     /// is called and is for, the last active first.
     pub async fn groups(
         &self,
@@ -125,7 +126,7 @@ impl Chat {
                 let group = conversation.group();
                 group.is_some_and(|group| holds(&group.name, &group.description))
             })?;
-            active.truncate(most);
+            active.truncate(most.min(MAX_PAGE));
             let shown = active.iter().map(|one| folded.shown(me, &one.1));
             shown.collect::<Result<_, _>>()?
         };
